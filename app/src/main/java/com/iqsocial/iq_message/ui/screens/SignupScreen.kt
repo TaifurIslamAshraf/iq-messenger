@@ -23,6 +23,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import com.iqsocial.iq_message.data.Country
 import com.iqsocial.iq_message.data.remote.ApiResult
+import com.iqsocial.iq_message.data.remote.typedReferralCode
 import com.iqsocial.iq_message.ui.icons.IqIcons
 import com.iqsocial.iq_message.ui.theme.Crimson
 import com.iqsocial.iq_message.ui.theme.Ink
@@ -36,13 +37,12 @@ private enum class SignupStep { Phone, Details }
  * Signing up in two steps: the number is checked against the server before the
  * rest of the form appears.
  *
- * The check is what makes this worth splitting. `/check_phone` knows two things
- * the app can't — whether the number is already registered, and whether this
- * device is tied to another account — and either one makes the whole form a
+ * The check is what makes this worth splitting. `/v1/auth/check-phone` knows two
+ * things the app can't — whether the number is already registered, and whether
+ * this device is tied to another account — and either one makes the whole form a
  * waste of typing. Asking first turns that into one tap.
  *
- * Still no OTP here: the check leaves a code on the server but signup never asks
- * for it, so step two goes straight to creating the account.
+ * No OTP: step two goes straight to creating the account.
  */
 @Composable
 fun SignupScreen(
@@ -60,6 +60,7 @@ fun SignupScreen(
     var fullname by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf("") }
+    var refCode by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
 
@@ -92,7 +93,8 @@ fun SignupScreen(
                 phone = country.composeForApi(phone),
                 password = password,
                 confirmPassword = confirm,
-                countryCode = country.iso
+                countryCode = country.iso,
+                refCode = refCode
             )
             loading = false
             when (result) {
@@ -231,6 +233,16 @@ fun SignupScreen(
                     placeholder = "Repeat your password",
                     keyboardType = KeyboardType.Password,
                     isPassword = true,
+                    enabled = !loading
+                )
+
+                // Optional: a friend's code earns them a share of the stars this account collects.
+                Spacer(Modifier.height(d.gapLg))
+                AuthField(
+                    label = "Referral code (optional)",
+                    value = refCode,
+                    onValueChange = { refCode = typedReferralCode(it) },
+                    placeholder = "IQ-7KQ2M9XA",
                     enabled = !loading
                 )
 
