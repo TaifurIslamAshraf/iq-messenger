@@ -74,13 +74,19 @@ object AuthApi {
                 .put("device_id", deviceId)
         ).map(AuthUser::from)
 
-    /** No OTP step - the server creates the account, with the name, and answers its session. */
+    /**
+     * No OTP step - the server creates the account, with the name, and answers its session.
+     *
+     * [refCode] is a friend's referral code, or blank for none. An unknown one is refused before the account is
+     * made, with the server's own sentence, so the form can say so.
+     */
     suspend fun register(
         fullname: String,
         phone: String,
         password: String,
         country: String,
-        deviceId: String
+        deviceId: String,
+        refCode: String = ""
     ): ApiResult<AuthUser> {
         val body = JSONObject()
             .put("fullname", fullname)
@@ -88,8 +94,11 @@ object AuthApi {
             .put("password", password)
             .put("country", country)
             .put("device_id", deviceId)
+        if (refCode.isNotBlank()) body.put("ref_code", refCode.trim())
         val result = ApiClient.post("/v1/auth/signup", body)
         if (!result.routeMissing) return result.map(AuthUser::from)
+        // Referrals are the messenger server's own; the main backend has no use for the code.
+        body.remove("ref_code")
 
         // The main backend's signup drops the name (BUG-095), so it is saved right after, on the new account.
         val created = accountPost("/signup", body).map(AuthUser::from)

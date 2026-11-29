@@ -103,6 +103,7 @@ import com.iqsocial.iq_message.ui.screens.PeopleScreen
 import com.iqsocial.iq_message.ui.screens.PeopleSearchScreen
 import com.iqsocial.iq_message.ui.screens.PersonScreen
 import com.iqsocial.iq_message.ui.screens.QrScreen
+import com.iqsocial.iq_message.ui.screens.ReferralsScreen
 import com.iqsocial.iq_message.ui.screens.ReelsScreen
 import com.iqsocial.iq_message.ui.screens.ChatSearchScreen
 import com.iqsocial.iq_message.ui.screens.ThreadSearchScreen
@@ -168,6 +169,9 @@ sealed interface Route {
     data class Reels(val start: Int) : Route
 
     data object EditProfile : Route
+
+    /** Refer & Earn: this account's code and the people it is paid on. */
+    data object Referrals : Route
     data object Privacy : Route
     data object Notifications : Route
 
@@ -874,6 +878,7 @@ fun IqApp(
                         onSearch = { nav.push(Route.ChatSearch) },
                         onEditProfile = { nav.push(Route.EditProfile) },
                         onQrCode = { nav.push(Route.QrCode) },
+                        onReferrals = { nav.push(Route.Referrals) },
                         onCrop = { picked, kind ->
                             nav.push(
                                 Route.CropPicture(
@@ -984,6 +989,8 @@ fun IqApp(
                 }
 
                 Route.Privacy -> PrivacyScreen(onBack = { nav.pop() })
+
+                Route.Referrals -> ReferralsScreen(onBack = { nav.pop() })
 
                 Route.Notifications -> NotificationsScreen(onBack = { nav.pop() })
 
@@ -1227,6 +1234,7 @@ private fun HomeShell(
     onSearch: () -> Unit,
     onEditProfile: () -> Unit,
     onQrCode: () -> Unit,
+    onReferrals: () -> Unit,
     onCrop: (Uri, ProfileImage) -> Unit,
     onPrivacy: () -> Unit,
     onNotifications: () -> Unit,
@@ -1280,13 +1288,14 @@ private fun HomeShell(
                     onFindPeople = onNewMessage
                 )
 
-                HomeTab.Rewards -> RewardsScreen(onOpenChat = onOpenChat)
+                HomeTab.Rewards -> RewardsScreen(onOpenChat = onOpenChat, onReferrals = onReferrals)
 
                 HomeTab.Settings -> ProfileScreen(
                     onBack = { onTabChange(HomeTab.Chats) },
                     onLogOut = onLogOut,
                     onEditProfile = onEditProfile,
                     onQrCode = onQrCode,
+                    onReferrals = onReferrals,
                     onCrop = onCrop,
                     onPrivacy = onPrivacy,
                     onNotifications = onNotifications

@@ -90,7 +90,9 @@ import java.util.Locale
  */
 @Composable
 fun RewardsScreen(
-    onOpenChat: (String) -> Unit = {}
+    onOpenChat: (String) -> Unit = {},
+    /** Refer & Earn, where commission from referred people comes from. */
+    onReferrals: () -> Unit = {}
 ) {
     SystemBarIcons(darkIcons = true)
     val d = IqTheme.dimens
@@ -244,6 +246,7 @@ fun RewardsScreen(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
+            ReferPill(onClick = onReferrals)
         }
         PullToRefreshBox(
             isRefreshing = loading && today != null,
@@ -362,6 +365,30 @@ fun RewardsScreen(
 }
 
 /* -- the pieces ----------------------------------------------------------- */
+
+/** The way to Refer & Earn: stars from people this account brings in land in the same balance. */
+@Composable
+private fun ReferPill(onClick: () -> Unit) {
+    val d = IqTheme.dimens
+    Row(
+        Modifier
+            .clip(CircleShape)
+            .background(CrimsonTint)
+            .clickable(onClick = onClick)
+            .padding(horizontal = d.gapMd, vertical = d.gapXs),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(IqIcons.PersonAdd, null, Modifier.size(d.iconSm), tint = Crimson)
+        Spacer(Modifier.width(d.gapXs))
+        Text(
+            "Refer & Earn",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = Crimson,
+            maxLines = 1
+        )
+    }
+}
 
 /**
  * This page before it has arrived, in this page's own shape.

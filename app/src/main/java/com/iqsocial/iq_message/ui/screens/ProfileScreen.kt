@@ -115,6 +115,8 @@ fun ProfileScreen(
     onEditProfile: () -> Unit = {},
     /** This account's QR code, which is how somebody adds it without a number. */
     onQrCode: () -> Unit = {},
+    /** Refer & Earn: this account's referral code and the people it is paid on. */
+    onReferrals: () -> Unit = {},
     /** A picture has been chosen; it is cropped before anything is uploaded. */
     onCrop: (Uri, ProfileImage) -> Unit = { _, _ -> },
     onPrivacy: () -> Unit = {},
@@ -317,6 +319,15 @@ fun ProfileScreen(
                             ).joinToString(" \u00b7 ").ifBlank { "Name, bio, birthday and more" }
                         } ?: "Profile & verification",
                         onClick = onEditProfile
+                    ) { Icon(IqIcons.ChevronRight, null, Modifier.size(d.icon), tint = InkFaint) }
+
+                    SettingDivider()
+                    SettingRow(
+                        icon = IqIcons.PersonAdd,
+                        iconTint = Color(0xFFFFF1D6),
+                        title = "Refer & Earn",
+                        subtitle = "Invite friends and earn stars",
+                        onClick = onReferrals
                     ) { Icon(IqIcons.ChevronRight, null, Modifier.size(d.icon), tint = InkFaint) }
 
                     // 'Who can message', hidden for now: the messenger does not enforce

@@ -62,7 +62,8 @@ class AuthRepository(private val session: SessionStore) {
         phone: String,
         password: String,
         confirmPassword: String,
-        countryCode: String
+        countryCode: String,
+        refCode: String = ""
     ): ApiResult<AuthUser> {
         if (fullname.isBlank()) return ApiResult.Failure("Please enter your name")
         validatePhone(phone)?.let { return ApiResult.Failure(it) }
@@ -75,7 +76,8 @@ class AuthRepository(private val session: SessionStore) {
             phone = phone.trim(),
             password = password,
             country = countryCode,
-            deviceId = session.deviceId
+            deviceId = session.deviceId,
+            refCode = refCode
         )
         if (result is ApiResult.Success) session.save(result.data)
         return result
