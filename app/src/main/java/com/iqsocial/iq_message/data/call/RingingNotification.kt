@@ -217,7 +217,14 @@ object RingingNotification {
             lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
         }
         manager.createNotificationChannel(channel)
-        runCatching { manager.deleteNotificationChannel(CHANNEL_OLD) }
+        // Every earlier ringing channel: the first, "calls_incoming_v2", and any
+        // named after a ringtone number this build no longer has. Not the quiet one.
+        runCatching {
+            manager.notificationChannels
+                .map { it.id }
+                .filter { it.startsWith(CHANNEL_OLD) && it != CHANNEL && it != CHANNEL_QUIET }
+                .forEach { runCatching { manager.deleteNotificationChannel(it) } }
+        }
     }
 
     /** Longer than any ring the server sets, short enough not to be a leftover. */
@@ -233,7 +240,8 @@ object RingingNotification {
      * old one is deleted alongside, or it would sit in the phone's settings as a
      * second "Incoming calls" that no longer rings for anything.
      */
-    private const val CHANNEL = "calls_incoming_v2"
+    private val CHANNEL: String
+        get() = CHANNEL_OLD + "_" + com.iqsocial.iq_message.data.media.Tones.ringTag
     private const val CHANNEL_OLD = "calls_incoming"
     private const val CHANNEL_QUIET = "calls_incoming_quiet"
     private const val ID = 4

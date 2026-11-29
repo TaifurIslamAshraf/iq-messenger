@@ -133,13 +133,14 @@ fun ReelsStrip(onOpen: (Int) -> Unit) {
                     )
                 }
             } else {
-                itemsIndexed(reels, key = { _, reel -> reel.id }) { index, reel ->
+                // A taste, not the feed: the first few, and the rest in the viewer,
+                // which goes on past them and loads more as it goes. The strip asks
+                // for no further pages of its own.
+                itemsIndexed(
+                    reels.take(STRIP_MAX),
+                    key = { _, reel -> reel.id }
+                ) { index, reel ->
                     ReelCard(reel) { onOpen(index) }
-                    // Three from the end of what is loaded, the next page is asked
-                    // for - early enough that scrolling does not reach an edge.
-                    if (index >= reels.size - 3) {
-                        LaunchedEffect(reels.size) { ReelsFeed.loadMore(token) }
-                    }
                 }
             }
         }
@@ -332,8 +333,11 @@ fun ReelsScreen(
                 // The decoder's word once it has spoken for this reel, the
                 // server's until then - never another reel's.
                 ratio = session.ratios[reels[page].id] ?: reels[page].shape,
-                player = if (playing) session.player else null,
-                videoReady = playing && session.shown == reels[page].id,
+                // Every page within reach has a player of its own, prepared and
+                // showing its first frame - so the page slides in with its picture
+                // already on it, and starts the moment it settles.
+                player = session.players[reels[page].id],
+                videoReady = session.ready[reels[page].id] == true,
                 paused = playing && paused,
                 onTap = {
                     paused = !paused
@@ -415,8 +419,8 @@ private fun ReelPage(
                         view.player = player
                         view.alpha = if (videoReady) 1f else 0f
                     },
-                    // Let go of the player as the page leaves, so the next page can
-                    // take it without two views drawing one video.
+                    // Let go of the player as the page leaves, so the player can be
+                    // handed to another page without two views drawing one video.
                     onRelease = { view -> view.player = null },
                     modifier = Modifier.fillMaxSize()
                 )
@@ -672,3 +676,6 @@ private val RIGHT_SHADE = androidx.compose.ui.unit.Dp(120f)
 private val Reel.shape: Float
     get() = if (width > 0 && height > 0) width.toFloat() / height else ratio
 private const val CARDS_WHILE_LOADING = 5
+
+/** Reels shown in the home strip, at most. */
+private const val STRIP_MAX = 5

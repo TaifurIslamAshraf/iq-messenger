@@ -335,8 +335,12 @@ class IqMessagingService : FirebaseMessagingService() {
          * The manifest's `default_notification_channel_id` names the first of these
          * and has to be changed with it.
          */
-        const val CHANNEL_MESSAGES = "messages_v2"
-        const val CHANNEL_MISSED_CALLS = "missed_calls_v2"
+        // Named after the sound's resource number - see Tones.channelTag for why a
+        // fixed name went silent.
+        val CHANNEL_MESSAGES: String
+            get() = "messages_" + com.iqsocial.iq_message.data.media.Tones.notifyTag
+        val CHANNEL_MISSED_CALLS: String
+            get() = "missed_calls_" + com.iqsocial.iq_message.data.media.Tones.notifyTag
 
         /**
          * Things that happened to this account rather than things said to it.
@@ -346,10 +350,11 @@ class IqMessagingService : FirebaseMessagingService() {
          * and the heads-up a message gets, and a reader who wants one without the
          * other can only have that if the two are separable.
          */
-        const val CHANNEL_ALERTS = "alerts_v2"
+        val CHANNEL_ALERTS: String
+            get() = "alerts_" + com.iqsocial.iq_message.data.media.Tones.notifyTag
 
-        /** What the same three were called before the sound changed. */
-        private val CHANNELS_OLD = listOf("messages", "missed_calls", "alerts")
+        /** The names the same three have had, under every sound number. */
+        private val CHANNEL_FAMILIES = listOf("messages", "missed_calls", "alerts")
 
         /** The two fields every push carries, and so the two extras a tap carries. */
         const val EXTRA_EVENT = "event"
@@ -423,7 +428,27 @@ class IqMessagingService : FirebaseMessagingService() {
 
             // Only once the new ones exist, so nothing can arrive in the gap and
             // fall back to the manifest's default channel.
-            CHANNELS_OLD.forEach { runCatching { manager.deleteNotificationChannel(it) } }
+            //
+            // Every older one goes: "messages", "messages_v2", and any channel
+            // named after a sound number that is no longer this build's - each of
+            // them silent, and each a duplicate "Messages" in the phone's settings.
+            // Conversation channels Android made under an old parent go too; they
+            // are made again under the current one the next time it is needed.
+            val keep = setOf(CHANNEL_MESSAGES, CHANNEL_MISSED_CALLS, CHANNEL_ALERTS)
+            runCatching {
+                manager.notificationChannels
+                    .filter { channel ->
+                        val id = channel.id
+                        val parent = channel.parentChannelId
+                        when {
+                            id in keep -> false
+                            parent != null -> parent !in keep &&
+                                CHANNEL_FAMILIES.any { parent == it || parent.startsWith(it + "_") }
+                            else -> CHANNEL_FAMILIES.any { id == it || id.startsWith(it + "_") }
+                        }
+                    }
+                    .forEach { runCatching { manager.deleteNotificationChannel(it.id) } }
+            }
         }
     }
 }

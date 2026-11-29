@@ -145,26 +145,17 @@ fun rememberScreenShareToggle(): () -> Unit {
     }
     val askCamera = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) CallEngine.switchToVideo()
+    ) { _ ->
+        // Asked for now so the camera can come on when the share ends; refused,
+        // the share goes ahead all the same.
         askScreen()
     }
     return remember(capture, askCamera) {
         {
-            val video = CallEngine.cameraOn ||
-                CallCenter.call?.type == CallType.VIDEO
-            when {
-                CallEngine.screenSharing -> CallEngine.stopScreenShare()
-                // Already a video call: straight to the screen.
-                video -> askScreen()
-                // A voice call: made a video call, then the screen.
-                ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-                    PackageManager.PERMISSION_GRANTED -> {
-                    CallEngine.switchToVideo()
-                    askScreen()
-                }
-                else -> askCamera.launch(Manifest.permission.CAMERA)
-            }
+            // Straight to the screen, on either kind of call. A voice call is drawn
+            // as a video call while the share lasts and goes back to being a voice
+            // call after it, so it never needs the camera - see afterShare.
+            if (CallEngine.screenSharing) CallEngine.stopScreenShare() else askScreen()
         }
     }
 }

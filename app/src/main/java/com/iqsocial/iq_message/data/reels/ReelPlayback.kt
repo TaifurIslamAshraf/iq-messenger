@@ -61,16 +61,20 @@ object ReelCache {
 }
 
 /**
- * One viewing of the reels: a player, and the next few reels loaded ahead of it.
+ * One viewing of the reels: a small pool of players, and the reels further ahead
+ * loaded onto disk.
  *
- * Opened when the viewer opens and released when it closes. Built on Media3's
- * `DefaultPreloadManager`, which exists for exactly this - a feed of short videos
- * swiped one at a time - and is told two things: which reel is playing, and how much
- * of each reel near it to have ready.
+ * **Three players, not one.** With one player every swipe was a cold start: the
+ * player was handed the next reel, and only then brought up a decoder, attached
+ * to the new page's surface and decoded a first frame - a few hundred
+ * milliseconds of black, however much of the reel was already downloaded. Now the
+ * reel before, the one playing and the one after each have a player of their own,
+ * attached to their own page, prepared and holding their first frame. A swipe
+ * only says "play" to a player that is already showing its picture.
  *
- * Everything it downloads goes through [ReelCache] on the way, so a reel loaded
- * ahead and then played is played from disk, and one watched twice is downloaded
- * once.
+ * Further ahead than that, Media3's `DefaultPreloadManager` downloads the next
+ * reels into [ReelCache], so when a player is given one of them it reads it from
+ * disk.
  */
 @OptIn(UnstableApi::class)
 class ReelSession(context: Context) {
@@ -85,116 +89,133 @@ class ReelSession(context: Context) {
     private var budget: List<Long> = emptyList()
 
     /**
-     * How much of a reel to have ready, by how far ahead of the playing one it is.
+     * How much of a reel to download ahead, by how far ahead of the playing one
+     * it is.
      *
-     * Only ahead: a reel already behind has been played, so most of it is on disk
-     * already and swiping back to it is quick without help. Everything outside the
-     * budget answers null, and the preload manager then *clears* that reel - drops
-     * what it had loaded - which is what keeps memory flat however far somebody
-     * swipes.
+     * From the second reel on. The next one is not the preload manager's any more:
+     * it has a player of its own, loading it already, and preloading it as well
+     * would be downloading it twice. Everything outside the budget answers null,
+     * and the preload manager then drops what it had - which keeps memory flat
+     * however far somebody swipes.
      */
     private val control =
         TargetPreloadStatusControl<Int, DefaultPreloadManager.PreloadStatus> { rank ->
             val ahead = rank - current
-            if (ahead <= 0) null
+            if (ahead <= 1) null
             else budget.getOrNull(ahead - 1)
                 ?.let { DefaultPreloadManager.PreloadStatus.specifiedRangeLoaded(it) }
         }
 
-    private val builder = DefaultPreloadManager.Builder(app, control)
-        .setMediaSourceFactory(DefaultMediaSourceFactory(cachedSource(app)))
-        .setLoadControl(reelLoadControl())
+    private val preload: DefaultPreloadManager =
+        DefaultPreloadManager.Builder(app, control)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(cachedSource(app)))
+            .setLoadControl(reelLoadControl())
+            .build()
 
-    /** The one player every page shares. Built by the preload manager's builder,
-     *  so the two use the same loaders and the player can take a preloaded source
-     *  without loading it again. */
-    val player: ExoPlayer = builder.buildExoPlayer().apply {
-        // Reels loop until swiped away, which is what a reel is.
-        repeatMode = Player.REPEAT_MODE_ONE
-        // Takes audio focus, so a ringing call or a voice note pauses it instead of
-        // playing over the top of it.
-        setAudioAttributes(AudioAttributes.DEFAULT, true)
+    /** A player and the reel it holds, if any. */
+    private class Slot(val player: ExoPlayer) {
+        var reel: String? = null
+        var index: Int = -1
     }
 
     /**
-     * The reel whose own first frame is on the surface - not merely the one asked
-     * for.
+     * Which player holds which reel, for the pages to attach to.
      *
-     * Every page shares this one player, and a player that is switched to a new
-     * reel goes on showing the last frame of the old one until the new one has
-     * decoded something. The new page was drawing exactly that: for a moment, the
-     * reel just swiped away, sitting on the page of the next one. Pages keep their
-     * video hidden until this names them, and show their own thumbnail meanwhile.
+     * State, so a page recomposes onto its player the moment one is given to it.
      */
-    var shown by mutableStateOf<String?>(null)
-        private set
+    val players = mutableStateMapOf<String, ExoPlayer>()
+
+    /**
+     * Reels whose own first frame is on their player's surface.
+     *
+     * A page keeps its video hidden until its reel is here. Each player now draws
+     * only its own reel, so there is no other reel's frame to hide any more - but
+     * a player just given a reel has nothing on its surface yet, and a hidden view
+     * over black is the same black, without a flash of a stale surface first.
+     */
+    val ready = mutableStateMapOf<String, Boolean>()
 
     /**
      * Each reel's real shape - width over height, as the decoder reports it - by
-     * reel id.
-     *
-     * The page sizes the video's frame from this, so the frame is this reel's
-     * shape before its first picture is drawn into it. It used to be the player
-     * view's own business, and the player view asked the shared player - which,
-     * at the moment a new page took it, was still describing the *previous*
-     * reel. A landscape reel followed by an upright one drew the upright one's
-     * first frames into a landscape box, squashed, until the new size caught up.
+     * reel id. The page sizes the video's frame from this, so the frame is the
+     * reel's own shape before its first picture is drawn into it.
      */
     val ratios = mutableStateMapOf<String, Float>()
 
-    /** The reel [playAt] last asked for, waiting for its first frame. */
-    private var pending: String? = null
+    private val slots: List<Slot> = List(POOL) { Slot(newPlayer()) }
 
-    /**
-     * Credits a drawn frame to the reel it actually came from.
-     *
-     * "A first frame was rendered" is not enough on its own, and trusting it was
-     * the bug that survived the first fix. The page swiped to attaches a new
-     * surface to the shared player, and a player given a new surface redraws the
-     * frame it is holding onto it - the old reel's - and reports that as a first
-     * frame too. Taken at its word, that marked the new page ready while the old
-     * reel's picture was on it.
-     *
-     * The analytics version of the callback says which media the frame belongs to:
-     * the timeline and window as the playback thread saw them when it drew. A frame
-     * from anything but the reel just asked for is ignored, whatever it reports.
-     * Delivered on the main thread, which is where Compose state wants writing.
-     */
-    init {
-        player.addAnalyticsListener(object : AnalyticsListener {
-            private val window = Timeline.Window()
-
-            /** Which reel the playback thread was on when it reported this. */
-            private fun reelOf(eventTime: AnalyticsListener.EventTime): String? {
-                val timeline = eventTime.timeline
-                if (timeline.isEmpty || eventTime.windowIndex >= timeline.windowCount) return null
-                return timeline.getWindow(eventTime.windowIndex, window).mediaItem.mediaId
+    private fun newPlayer(): ExoPlayer =
+        ExoPlayer.Builder(app)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(cachedSource(app)))
+            .setLoadControl(reelLoadControl())
+            .build()
+            .apply {
+                // Reels loop until swiped away, which is what a reel is.
+                repeatMode = Player.REPEAT_MODE_ONE
+                // Takes audio focus when it plays, so a ringing call or a voice note
+                // pauses it instead of playing over the top of it. Only the playing
+                // player ever asks; the others are paused.
+                setAudioAttributes(AudioAttributes.DEFAULT, true)
+                playWhenReady = false
+                addAnalyticsListener(listenerFor(this))
+                addListener(errorsFor(this))
             }
 
-            override fun onRenderedFirstFrame(
-                eventTime: AnalyticsListener.EventTime,
-                output: Any,
-                renderTimeMs: Long
-            ) {
-                val drawn = reelOf(eventTime)
-                if (drawn == pending) shown = drawn
-            }
-
-            // Reported before the first frame is, so by the time a page shows its
-            // video the frame around it already has the video's own shape.
-            override fun onVideoSizeChanged(
-                eventTime: AnalyticsListener.EventTime,
-                videoSize: VideoSize
-            ) {
-                val reel = reelOf(eventTime) ?: return
-                if (videoSize.width <= 0 || videoSize.height <= 0) return
-                ratios[reel] =
-                    videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height
-            }
-        })
+    /** Which reel a player's event is about, as its playback thread saw it. */
+    private fun reelOf(eventTime: AnalyticsListener.EventTime, window: Timeline.Window): String? {
+        val timeline = eventTime.timeline
+        if (timeline.isEmpty || eventTime.windowIndex >= timeline.windowCount) return null
+        return timeline.getWindow(eventTime.windowIndex, window).mediaItem.mediaId
     }
 
-    private val preload: DefaultPreloadManager = builder.build()
+    private fun listenerFor(player: ExoPlayer) = object : AnalyticsListener {
+        private val window = Timeline.Window()
+
+        // Credited to the reel the frame came from, and only if this player still
+        // holds that reel: a slot can be handed on while its last frame is in
+        // flight.
+        override fun onRenderedFirstFrame(
+            eventTime: AnalyticsListener.EventTime,
+            output: Any,
+            renderTimeMs: Long
+        ) {
+            val drawn = reelOf(eventTime, window) ?: return
+            if (slots.any { it.player === player && it.reel == drawn }) ready[drawn] = true
+        }
+
+        override fun onVideoSizeChanged(
+            eventTime: AnalyticsListener.EventTime,
+            videoSize: VideoSize
+        ) {
+            val reel = reelOf(eventTime, window) ?: return
+            if (videoSize.width <= 0 || videoSize.height <= 0) return
+            ratios[reel] = videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height
+        }
+    }
+
+    /**
+     * A player that cannot get a decoder, or fails some other way.
+     *
+     * Three decoders at once is more than some phones have. A neighbour that fails
+     * is simply stopped - it plays from cold when it is reached, as every reel used
+     * to. The playing one that fails gets the neighbours' decoders: they are
+     * stopped and it is tried once more.
+     */
+    private fun errorsFor(player: ExoPlayer) = object : Player.Listener {
+        private var retried = false
+
+        override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+            val slot = slots.firstOrNull { it.player === player } ?: return
+            if (slot.index != current) {
+                player.stop()
+                return
+            }
+            if (retried) return
+            retried = true
+            slots.filter { it !== slot }.forEach { it.player.stop() }
+            player.prepare()
+        }
+    }
 
     /** One MediaItem per reel, kept: the preload manager finds its sources by item. */
     private val items = HashMap<String, MediaItem>()
@@ -224,46 +245,92 @@ class ReelSession(context: Context) {
     }
 
     /**
-     * Plays the reel at [index] and moves the preloading along with it.
+     * Plays the reel at [index], and gets the reels either side of it ready.
      *
-     * The budget is read here, at every swipe, rather than once: the person may
-     * walk out of Wi-Fi, or turn Data Saver on, halfway down the feed.
+     * The players already holding a wanted reel keep it - that is the point: the
+     * one swiped to was prepared while the last one played. Only a reel nobody
+     * holds is given to a player, and that player is one holding a reel that has
+     * fallen out of reach.
+     *
+     * The reel ahead is only made ready when the data allows: with Data Saver on,
+     * nothing ahead is loaded at all, as before.
      */
     fun playAt(index: Int, reels: List<Reel>) {
         val reel = reels.getOrNull(index) ?: return
-        val item = items[reel.id] ?: return
         current = index
         budget = budgetFor(app)
-        // Before the switch, so not one frame of the old reel can be credited to
-        // the new one.
-        pending = reel.id
-        shown = null
         preload.setCurrentPlayingIndex(index)
 
-        // The preloaded source when there is one - that is the whole point - and the
-        // plain item when there is not, which still plays, only from cold.
-        val source = preload.getMediaSource(item)
-        if (source != null) player.setMediaSource(source) else player.setMediaItem(item)
-        player.prepare()
-        player.playWhenReady = true
+        val wanted = buildList {
+            add(index)
+            if (budget.isNotEmpty() && index + 1 <= reels.lastIndex) add(index + 1)
+            if (index - 1 >= 0) add(index - 1)
+        }
+        val wantedIds = wanted.mapNotNull { reels.getOrNull(it)?.id }.toSet()
+
+        // Players holding nothing wanted are free to be given something else.
+        val free = slots.filter { it.reel == null || it.reel !in wantedIds }.toMutableList()
+        wanted.forEach { at ->
+            val r = reels.getOrNull(at) ?: return@forEach
+            val held = slots.firstOrNull { it.reel == r.id }
+            if (held != null) {
+                held.index = at
+                return@forEach
+            }
+            val slot = free.removeFirstOrNull() ?: return@forEach
+            assign(slot, r, at)
+        }
+
+        // The playing one plays; every other one waits at its first frame.
+        slots.forEach { slot ->
+            val player = slot.player
+            if (slot.reel == reel.id) {
+                if (player.playbackState == Player.STATE_IDLE) player.prepare()
+                player.playWhenReady = true
+            } else if (player.playWhenReady) {
+                player.playWhenReady = false
+                // From the start when it is come back to, as a reel is.
+                player.seekTo(0)
+            }
+        }
 
         preload.invalidate()
     }
 
+    private fun assign(slot: Slot, reel: Reel, index: Int) {
+        val item = items[reel.id] ?: return
+        slot.reel?.let { old ->
+            players.remove(old)
+            ready.remove(old)
+        }
+        slot.reel = reel.id
+        slot.index = index
+        slot.player.playWhenReady = false
+        slot.player.setMediaItem(item)
+        slot.player.prepare()
+        players[reel.id] = slot.player
+    }
+
+    private fun playing(): ExoPlayer? = slots.firstOrNull { it.index == current && it.reel != null }?.player
+
     fun pause() {
-        player.playWhenReady = false
+        playing()?.playWhenReady = false
     }
 
     fun resume() {
-        player.playWhenReady = true
+        playing()?.playWhenReady = true
     }
 
     fun release() {
-        player.release()
+        players.clear()
+        slots.forEach { runCatching { it.player.release() } }
         preload.release()
     }
 
     private companion object {
+
+        /** Players kept: the reel before, the one playing, and the one after. */
+        const val POOL = 3
 
         /**
          * The download path: through the cache, to the network.

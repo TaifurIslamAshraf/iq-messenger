@@ -1,5 +1,16 @@
 package com.iqsocial.iq_message.ui.screens
 
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitEachGesture
+import com.iqsocial.iq_message.data.remote.CallType
+import androidx.compose.ui.text.style.TextAlign
+import com.iqsocial.iq_message.ui.components.Avatar
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
@@ -116,7 +127,13 @@ fun VideoCallScreen(
     /** The two sliders, which are only up while somebody is using them. */
     var looks by remember { mutableStateOf(false) }
     val lookContext = LocalContext.current
-    LaunchedEffect(Unit) { CameraLook.load(lookContext) }
+    LaunchedEffect(Unit) {
+        CameraLook.load(lookContext)
+        // The brightness slider is gone - the ring light does that job, with real
+        // light instead of a lifted picture - so a level saved from before it went
+        // must not go on brightening every call with no way to turn it down.
+        if (CameraLook.brightness > 0f) CameraLook.setBrightness(0f, lookContext)
+    }
     val me = remember(profile) {
         Person(
             id = profile?.uid.orEmpty().ifBlank { "me" },
@@ -170,6 +187,46 @@ fun VideoCallScreen(
          * asked for a clear view would have hidden the wrong thing.
          */
         var chrome by remember { mutableStateOf(true) }
+        // Putting the controls away closes whatever was open among them, so they
+        // come back as a clean bar rather than with a panel still unfolded.
+        LaunchedEffect(chrome) { if (!chrome) looks = false }
+
+        // A tap on the small picture swaps the two: yourself big, them small, and
+        // back again. Not while the screen is going out - the small card is then
+        // the way to stop it - and not with several people, where there is no one
+        // "them" to put in the corner.
+        var swapped by remember { mutableStateOf(false) }
+        val canSwap = !CallEngine.screenSharing && CallEngine.remoteFeeds.size <= 1
+        LaunchedEffect(canSwap) { if (!canSwap) swapped = false }
+
+        // The ring light - see RingLight. Offered while the camera is on and the
+        // room is dark, and kept on screen once switched on: the light it makes
+        // reaches the sensor too, and a switch that vanished because its own
+        // light made the room bright could never be switched off.
+        val cameraOn = CallEngine.cameraOn
+        val dark = rememberDarkSurroundings(active = cameraOn)
+        var ringOn by remember { mutableStateOf(false) }
+        // A light for a camera that is off lights nobody; it goes off with it.
+        LaunchedEffect(cameraOn) { if (!cameraOn) ringOn = false }
+        val lightOffered = cameraOn && (dark || ringOn)
+        FullBrightness(active = ringOn)
+
+        // The light is for your own face, so turning it on puts your own camera
+        // in the clear middle of it, where you can see what the light is doing.
+        // Turning it off puts the call back the way it was - but only if the
+        // light was what swapped it; a swap you made yourself is yours to undo.
+        var swappedByLight by remember { mutableStateOf(false) }
+        LaunchedEffect(ringOn) {
+            if (ringOn) {
+                if (canSwap && !swapped) {
+                    swapped = true
+                    swappedByLight = true
+                }
+            } else if (swappedByLight) {
+                swapped = false
+                swappedByLight = false
+            }
+        }
 
         // Their camera, full screen. Until a frame arrives - they have not joined,
         // or have their camera off - the seeded gradient stands in, which is the same
@@ -184,7 +241,23 @@ fun VideoCallScreen(
                 .pointerInput(Unit) { detectTapGestures { chrome = !chrome } }
         ) {
             val feeds = CallEngine.remoteFeeds
-            if (feeds.size > 1) {
+            if (CallEngine.screenSharing) {
+                // Sharing: nobody's camera, as on Messenger - theirs is put away
+                // along with this one, and their face stands in the middle so the
+                // screen still says who the call is with.
+                Avatar(
+                    person = person,
+                    size = d.scaled(96),
+                    modifier = Modifier.align(Alignment.Center)
+                )
+            } else if (swapped) {
+                // Swapped: your own camera fills the screen, mirrored as always.
+                CallVideo(
+                    track = CallEngine.localVideo,
+                    modifier = Modifier.fillMaxSize(),
+                    mirror = true
+                )
+            } else if (feeds.size > 1) {
                 // More than one other person, so there is no "their camera" to fill
                 // the screen with. Only one was ever drawn before - whichever the
                 // room listed first - and the rest were in the call unseen.
@@ -218,19 +291,34 @@ fun VideoCallScreen(
             )
         }
 
+        // Over the picture and under everything else: the white has a hole in the
+        // middle for the call, and your own preview and the controls stay on top.
+        if (ringOn) RingLightOverlay(strength = RingLight.strength)
+
         // Your own camera, which is now nobody's child: it is placed over the
         // call rather than inside the header, so it can be put down anywhere and
         // can stay while everything else is away.
         // Read out here: inside the lambdas below, the layout scopes are nearer
         // receivers and these are no longer reachable without naming one.
         val roomFor = selfWidthIn(maxWidth)
-        SelfView(
-            me = me,
-            chrome = chrome,
-            onTap = { chrome = !chrome },
-            wide = maxWidth,
-            tall = maxHeight
-        )
+        // Only when there is something of yours to show. A voice call drawn as a
+        // video call because the other side is sharing their screen has no camera
+        // at this end, and an empty card where a face would be is a camera that
+        // looks switched on and broken.
+        val showSelf = CallEngine.cameraOn || CallEngine.screenSharing ||
+            call?.type == CallType.VIDEO
+        if (showSelf) {
+            SelfView(
+                me = me,
+                peer = person,
+                sharing = CallEngine.screenSharing,
+                swapped = swapped,
+                chrome = chrome,
+                onTap = { if (canSwap) swapped = !swapped else chrome = !chrome },
+                wide = maxWidth,
+                tall = maxHeight
+            )
+        }
 
         AnimatedVisibility(
             visible = chrome,
@@ -243,7 +331,14 @@ fun VideoCallScreen(
             Column(
                 Modifier
                     .fillMaxWidth()
+                    // White icons and a white name on the light's white would be
+                    // nothing at all, so the header gets a shade of its own.
+                    .then(
+                        if (ringOn) Modifier.background(Color.Black.copy(alpha = 0.55f))
+                        else Modifier
+                    )
                     .statusBarsPadding()
+                    .padding(bottom = if (ringOn) d.gapMd else 0.dp)
             ) {
                 Row(
                     Modifier
@@ -291,27 +386,6 @@ fun VideoCallScreen(
                             IqIcons.Sparkle, "Camera look",
                             Modifier.size(d.iconLg),
                             tint = if (lit) Color.Black else Color.White
-                        )
-                    }
-                    Spacer(Modifier.width(d.gapSm))
-                    // Filled while the screen is going out, the same as the look
-                    // button beside it: the state is readable without asking.
-                    val sharing = CallEngine.screenSharing
-                    Box(
-                        Modifier
-                            .size(d.iconButtonLg)
-                            .clip(CircleShape)
-                            .background(
-                                if (sharing) Color.White else Color.White.copy(alpha = 0.16f)
-                            )
-                            .clickable(onClick = toggleShare),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            IqIcons.ScreenShare,
-                            if (sharing) "Stop sharing screen" else "Share screen",
-                            Modifier.size(d.iconLg),
-                            tint = if (sharing) Color.Black else Color.White
                         )
                     }
                     Spacer(Modifier.width(d.gapMd))
@@ -372,6 +446,8 @@ fun VideoCallScreen(
 
                 if (looks) {
                     CameraLookPanel(
+                        ringOn = ringOn,
+                        onRing = { ringOn = it },
                         onDone = { looks = false },
                         modifier = Modifier
                             .padding(horizontal = d.gutterTight)
@@ -396,6 +472,26 @@ fun VideoCallScreen(
             humpWidth = d.scaled(92),
             humpHeight = bulge
         )
+
+        // Just above the control bar, or near the bottom edge while the bar is
+        // away. Only while it is offered - see above.
+        AnimatedVisibility(
+            // Down off the bottom edge with the control bar when the controls are
+            // put away, and back up with it.
+            visible = lightOffered && chrome,
+            enter = slideInVertically { it } + fadeIn(),
+            exit = slideOutVertically { it } + fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(
+                    start = d.gutterTight,
+                    end = d.gutterTight,
+                    bottom = if (chrome) endBtn + ctrl + d.gapXl else d.gapXl
+                )
+        ) {
+            RingLightControl(on = ringOn, onToggle = { ringOn = it })
+        }
 
         AnimatedVisibility(
             visible = chrome,
@@ -470,10 +566,13 @@ fun VideoCallScreen(
                     onClick = toggleCamera,
                     modifier = Modifier.weight(1f)
                 )
+                // Where Flip was: flipping is still on the self-view itself, and
+                // sharing is the thing reached for mid-call.
                 VideoControl(
-                    icon = IqIcons.FlipCamera,
-                    label = "Flip",
-                    onClick = { CallEngine.flipCamera() },
+                    icon = IqIcons.ScreenShare,
+                    label = if (CallEngine.screenSharing) "Stop share" else "Share",
+                    enabled = true,
+                    onClick = toggleShare,
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -505,6 +604,12 @@ private fun selfWidthIn(space: Dp): Dp = (space * 0.27f).coerceIn(88.dp, 150.dp)
 @Composable
 private fun BoxScope.SelfView(
     me: Person,
+    /** The other person, for when the two pictures have been swapped. */
+    peer: Person,
+    /** The screen is going out instead of the camera - see [SharingCard]. */
+    sharing: Boolean,
+    /** Their picture in here and yours on the big screen. */
+    swapped: Boolean,
     chrome: Boolean,
     onTap: () -> Unit,
     wide: Dp,
@@ -515,21 +620,33 @@ private fun BoxScope.SelfView(
     val scope = rememberCoroutineScope()
     val bars = WindowInsets.systemBars
 
-    val sizeDp = selfWidthIn(wide)
+    // Two fingers make it bigger, up to most of the screen's width, and back
+    // down to where it started; never smaller than that, or it stops being a
+    // picture of anybody.
+    var zoom by remember { mutableFloatStateOf(1f) }
+    val baseDp = selfWidthIn(wide)
+    val maxZoom = (wide * MAX_SELF_SHARE / baseDp).coerceAtLeast(1f)
+    val sizeDp = baseDp * zoom
     val across = with(density) { wide.toPx() }
     val down = with(density) { tall.toPx() }
-    val mine = with(density) { sizeDp.toPx() }
-    val high = mine / RATIO
+    val baseMine = with(density) { baseDp.toPx() }
+    val mine = baseMine * zoom
     val edge = with(density) { d.gutterTight.toPx() }
     // Clear of the notch at the top and of the gesture bar at the bottom: a
     // self-view under either is one that cannot be picked up again.
     val sky = bars.getTop(density) + with(density) { d.gapMd.toPx() }
     val floor = bars.getBottom(density) + edge
 
-    fun inside(at: Offset) = Offset(
-        at.x.coerceIn(edge, (across - mine - edge).coerceAtLeast(edge)),
-        at.y.coerceIn(sky, (down - high - floor).coerceAtLeast(sky))
-    )
+    // The size is read when asked, not when this was composed: it changes in the
+    // middle of a pinch, under a gesture that was set up before it did.
+    fun inside(at: Offset): Offset {
+        val w = baseMine * zoom
+        val h = w / RATIO
+        return Offset(
+            at.x.coerceIn(edge, (across - w - edge).coerceAtLeast(edge)),
+            at.y.coerceIn(sky, (down - h - floor).coerceAtLeast(sky))
+        )
+    }
 
     // Where it starts: the top right, which is where it always was.
     val spot = remember { Animatable(Offset(across - mine - edge, sky), Offset.VectorConverter) }
@@ -548,29 +665,66 @@ private fun BoxScope.SelfView(
             .width(sizeDp)
             .aspectRatio(RATIO)
             .clip(RoundedCornerShape(d.radiusLg))
-            .background(avatarBrush(me.seed))
-            .pointerInput(across, down) {
-                detectDragGestures(
-                    onDragStart = { held = true },
-                    onDragEnd = {
-                        held = false
+            .background(avatarBrush(if (swapped) peer.seed else me.seed))
+            // One finger drags it, two make it bigger or smaller, and a touch that
+            // does neither is a tap. One handler for all three, because they are
+            // told apart only by what the fingers did: a drag that started as a tap
+            // must not also fire one when it ends.
+            .pointerInput(across, down, maxZoom) {
+                val slop = viewConfiguration.touchSlop
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    held = true
+                    var travelled = 0f
+                    var pinched = false
+                    do {
+                        val event = awaitPointerEvent()
+                        if (event.changes.count { it.pressed } > 1) {
+                            val z = event.calculateZoom()
+                            if (z != 1f) {
+                                zoom = (zoom * z).coerceIn(1f, maxZoom)
+                                pinched = true
+                            }
+                        }
+                        val pan = event.calculatePan()
+                        travelled += pan.getDistance()
+                        if (travelled > slop || pinched) {
+                            scope.launch { spot.snapTo(inside(spot.value + pan)) }
+                            event.changes.forEach { if (it.positionChanged()) it.consume() }
+                        }
+                    } while (event.changes.any { it.pressed })
+                    held = false
+                    if (travelled <= slop && !pinched) {
+                        onTap()
+                    } else {
                         scope.launch {
                             spot.animateTo(
                                 inside(spot.value),
                                 spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMedium)
                             )
                         }
-                    },
-                    onDragCancel = { held = false }
-                ) { change, drag ->
-                    // Taken here, so the tap that hides the controls does not also
-                    // fire at the end of every drag.
-                    change.consume()
-                    scope.launch { spot.snapTo(inside(spot.value + drag)) }
+                    }
                 }
             }
-            .pointerInput(Unit) { detectTapGestures { onTap() } }
     ) {
+        if (sharing) {
+            SharingCard()
+            return@Box
+        }
+        if (swapped) {
+            // Their picture in the corner; their face when there is no picture.
+            val theirs = CallEngine.remoteVideo
+            if (theirs != null) {
+                CallVideo(track = theirs, modifier = Modifier.fillMaxSize())
+            } else {
+                Avatar(
+                    person = peer,
+                    size = d.avatarMd,
+                    modifier = Modifier.align(Alignment.Center)
+                )
+            }
+            return@Box
+        }
         // Mirrored, because this is the one picture that behaves like a mirror:
         // you move left and the reflection moves left.
         CallVideo(
@@ -607,6 +761,48 @@ private fun BoxScope.SelfView(
 /** Width over height, the shape a phone camera gives held upright. */
 private const val RATIO = 0.67f
 
+/** The most of the screen's width the small picture can be pinched out to. */
+private const val MAX_SELF_SHARE = 0.62f
+
+/**
+ * In place of your own camera while the screen is shared: what is going on, and
+ * the button that ends it - where the eye goes for "me" on this screen.
+ */
+@Composable
+private fun BoxScope.SharingCard() {
+    val d = IqTheme.dimens
+    Box(
+        Modifier
+            .matchParentSize()
+            .background(Color.Black.copy(alpha = 0.28f))
+    )
+    Column(
+        Modifier
+            .align(Alignment.Center)
+            .padding(d.gapSm),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            "You're sharing your screen",
+            style = MaterialTheme.typography.bodySmall,
+            color = Color.White,
+            textAlign = TextAlign.Center
+        )
+        Spacer(Modifier.height(d.gapSm))
+        Text(
+            "Stop",
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = Color.White,
+            modifier = Modifier
+                .clip(RoundedCornerShape(d.radiusMd))
+                .background(Crimson)
+                .clickable { CallEngine.stopScreenShare() }
+                .padding(horizontal = d.gapLg, vertical = d.gapXs)
+        )
+    }
+}
+
 /**
  * Brightness and smoothing, over the call.
  *
@@ -621,7 +817,13 @@ private const val RATIO = 0.67f
  * one side and not the other would be a surprise, not a feature.
  */
 @Composable
-private fun CameraLookPanel(onDone: () -> Unit, modifier: Modifier = Modifier) {
+private fun CameraLookPanel(
+    /** The ring light - see RingLight - which sits here in place of brightness. */
+    ringOn: Boolean,
+    onRing: (Boolean) -> Unit,
+    onDone: () -> Unit,
+    modifier: Modifier = Modifier
+) {
     val d = IqTheme.dimens
     val context = LocalContext.current
     Column(
@@ -648,11 +850,33 @@ private fun CameraLookPanel(onDone: () -> Unit, modifier: Modifier = Modifier) {
                     .padding(horizontal = d.gapSm, vertical = d.gapXs)
             )
         }
-        LookSlider(
-            label = "Brightness",
-            value = CameraLook.brightness,
-            onChange = { CameraLook.setBrightness(it, context) }
-        )
+        // Light, where Brightness was. Brightening the picture only lifted the
+        // noise along with the face; the screen lighting the face gives the
+        // camera something real to see.
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "Light",
+                style = MaterialTheme.typography.bodyMedium,
+                color = Color.White.copy(alpha = 0.85f),
+                modifier = Modifier.weight(1f)
+            )
+            Switch(
+                checked = ringOn,
+                onCheckedChange = onRing,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = Crimson,
+                    checkedBorderColor = Crimson
+                )
+            )
+        }
+        if (ringOn) {
+            LookSlider(
+                label = "Light size",
+                value = RingLight.strength,
+                onChange = { RingLight.strength = it }
+            )
+        }
         LookSlider(
             label = "Smooth",
             value = CameraLook.smooth,

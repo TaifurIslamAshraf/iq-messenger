@@ -174,7 +174,22 @@ object CallEngine {
     fun connect(context: Context, connection: CallConnection, video: Boolean) {
         if (room != null) return
         leaving = false
-        val created = LiveKit.create(appContext = context.applicationContext)
+        // LiveKit's own audio handling is switched off. By default it runs Twilio's
+        // AudioSwitch, which on joining picks an output from its own list -
+        // Bluetooth, wired, **speakerphone**, earpiece, in that order - and so put
+        // every voice call on the loudspeaker a moment after [CallAudio] had put it
+        // to the ear. Two things deciding where the sound goes is one too many;
+        // [CallAudio] already takes the focus and the mode and follows headsets,
+        // so it is the only one now.
+        val created = LiveKit.create(
+            appContext = context.applicationContext,
+            overrides = io.livekit.android.LiveKitOverrides(
+                audioOptions = io.livekit.android.AudioOptions(
+                    audioHandler = io.livekit.android.audio.NoAudioHandler()
+                )
+            )
+        )
+        startedAsVideo = video
         room = created
 
         // The call's audio session first, and before anything records or plays.
@@ -374,8 +389,21 @@ object CallEngine {
     fun startScreenShare(permission: android.content.Intent) {
         val r = room ?: return
         if (screenSharing) return
+        // Remembered so the call can go back to what it was: a voice call is a
+        // video call only while the screen is going out, and returns to the ear
+        // - camera off, earpiece if that is where it was - when the share ends.
+        cameraBeforeShare = cameraOn
+        routeBeforeShare = CallAudio.route
         toSpeakerIfAtEar()
         scope.launch {
+            // The camera off first, as on Messenger - the other side is looking at
+            // the screen - and only muted, not taken down. Taking it down right
+            // after the share went up was two renegotiations on top of each other,
+            // and the share was the one that lost: the other phone's camera
+            // picture stopped and nothing came in its place. A mute is a message,
+            // not a renegotiation. The track is replaced when the share ends, in
+            // [cameraBackOn], which has to happen anyway.
+            if (cameraOn) cameraOffForShare(r)
             val ok = runCatching {
                 r.localParticipant.setScreenShareEnabled(
                     true,
@@ -389,18 +417,35 @@ object CallEngine {
                                 screenSharing = false
                                 if (room === r) {
                                     refresh(r)
-                                    if (was) cameraBackOn(r)
+                                    if (was) afterShare(r)
                                 }
                             }
                         }
                     )
                 )
             }.onFailure {
-                android.util.Log.w("CallEngine", "Could not share the screen", it)
+                android.util.Log.w(SHARE_TAG, "Could not share the screen", it)
             }.getOrDefault(false)
             screenSharing = ok
+            // What actually went up, for the next time the other side sees nothing.
+            r.localParticipant.trackPublications.values.forEach { pub ->
+                android.util.Log.i(
+                    SHARE_TAG,
+                    "share=" + ok + " published " + pub.source + " muted=" + pub.muted +
+                        " track=" + (pub.track?.javaClass?.simpleName ?: "none")
+                )
+            }
+            // No share - refused, or failed - so the call goes back to what it was.
+            if (!ok) afterShare(r)
             refresh(r)
         }
+    }
+
+    private suspend fun cameraOffForShare(r: Room) {
+        cameraReturn?.cancel()
+        runCatching { r.localParticipant.setCameraEnabled(false) }
+        cameraOn = false
+        refresh(r)
     }
 
     fun stopScreenShare() {
@@ -409,7 +454,35 @@ object CallEngine {
             runCatching { r.localParticipant.setScreenShareEnabled(false) }
             screenSharing = false
             refresh(r)
+            afterShare(r)
+        }
+    }
+
+    /** Whether the camera was on when the share began. */
+    private var cameraBeforeShare = false
+
+    /** Where the sound was when the share began. */
+    private var routeBeforeShare: CallAudio.Route? = null
+
+    /**
+     * The call as it was before the screen was shared.
+     *
+     * A video call gets its camera back. A voice call stays a voice call: no
+     * camera is turned on, and a call that was at the ear before the share - moved
+     * to the loudspeaker for it - goes back to the earpiece, unless the other side
+     * has a picture up now, which keeps it a video call.
+     */
+    private fun afterShare(r: Room) {
+        if (cameraBeforeShare) {
             cameraBackOn(r)
+            return
+        }
+        val context = appContext ?: return
+        if (routeBeforeShare == CallAudio.Route.EARPIECE &&
+            CallAudio.route == CallAudio.Route.SPEAKER &&
+            !inVideo
+        ) {
+            CallAudio.apply(context, CallAudio.Route.EARPIECE)
         }
     }
 
@@ -435,15 +508,30 @@ object CallEngine {
             delay(CAMERA_RETURN_MS)
             if (room !== r) return@launch
             val me = r.localParticipant
-            val old = me.getTrackPublication(io.livekit.android.room.track.Track.Source.CAMERA)
+            val cam = me.getTrackPublication(io.livekit.android.room.track.Track.Source.CAMERA)
                 ?.track as? io.livekit.android.room.track.LocalVideoTrack
-            if (old != null) {
-                if (warmCamera === old) warmCamera = null
-                runCatching { me.unpublishTrack(old, true) }
-                cameraOn = false
-                refresh(r)
+            if (cam != null) {
+                // The same track, its camera opened afresh. Android takes the
+                // camera from an app that is not on screen, and while the screen
+                // was shared this one mostly was not - so the capture is stopped
+                // and started again to get the lens back, and the track, which was
+                // only muted, is unmuted. Nothing is unpublished or published:
+                // taking the track down and putting a new one up was a
+                // renegotiation the new camera did not survive, and the other side
+                // got nothing while this side's preview stayed blank.
+                runCatching { cam.stopCapture() }
+                runCatching { cam.startCapture() }
+                    .onFailure { android.util.Log.w(SHARE_TAG, "Camera would not restart", it) }
+                val on = runCatching { me.setCameraEnabled(true) }
+                    .onFailure { android.util.Log.w(SHARE_TAG, "Camera would not unmute", it) }
+                    .getOrDefault(false)
+                cameraOn = on
+                android.util.Log.i(SHARE_TAG, "camera back after share: $on")
+            } else if (enableCamera(r)) {
+                // No camera track at all - the call started without one - so the
+                // ordinary way of turning it on.
+                cameraOn = true
             }
-            if (enableCamera(r)) cameraOn = true
             refresh(r)
         }
     }
@@ -454,6 +542,28 @@ object CallEngine {
         if (CallAudio.route == CallAudio.Route.EARPIECE) {
             CallAudio.apply(context, CallAudio.Route.SPEAKER)
         }
+    }
+
+    /** Whether this call began as a video call. */
+    private var startedAsVideo = false
+
+    /**
+     * A call with a picture in it, from either end.
+     *
+     * A video call is looked at, never held to the ear, so it has two places for
+     * its sound - the loudspeaker or a headset - and the earpiece is not one of
+     * them. That holds for a voice call that grew a picture too.
+     */
+    private val inVideo: Boolean
+        get() = startedAsVideo || cameraOn || screenSharing ||
+            remoteFeeds.any { it.video != null }
+
+    /** Off the earpiece whenever the call has a picture - see [inVideo]. */
+    private fun keepVideoOffEarpiece() {
+        // Only during a call: a late room event after hanging up must not take
+        // the audio stream back from whatever the phone went back to.
+        if (room == null) return
+        if (inVideo) toSpeakerIfAtEar()
     }
 
     /** Front to back and back again. */
@@ -486,19 +596,32 @@ object CallEngine {
      */
     fun cycleRoute() {
         val context = appContext ?: return
-        val next = when (CallAudio.route) {
-            CallAudio.Route.EARPIECE -> CallAudio.Route.SPEAKER
-            CallAudio.Route.SPEAKER ->
-                if (CallAudio.headsetAvailable) CallAudio.Route.BLUETOOTH
-                else CallAudio.Route.EARPIECE
-            CallAudio.Route.BLUETOOTH -> CallAudio.Route.EARPIECE
+        val next = if (inVideo) {
+            // Speaker and headset only: the earpiece is skipped, not offered.
+            when (CallAudio.route) {
+                CallAudio.Route.SPEAKER ->
+                    if (CallAudio.headsetAvailable) CallAudio.Route.BLUETOOTH
+                    else CallAudio.Route.SPEAKER
+                else -> CallAudio.Route.SPEAKER
+            }
+        } else {
+            when (CallAudio.route) {
+                CallAudio.Route.EARPIECE -> CallAudio.Route.SPEAKER
+                CallAudio.Route.SPEAKER ->
+                    if (CallAudio.headsetAvailable) CallAudio.Route.BLUETOOTH
+                    else CallAudio.Route.EARPIECE
+                CallAudio.Route.BLUETOOTH -> CallAudio.Route.EARPIECE
+            }
         }
-        CallAudio.apply(context, next)
+        if (next != CallAudio.route) CallAudio.apply(context, next)
     }
 
     fun setSpeaker(on: Boolean) {
         appContext?.let {
-            CallAudio.apply(it, if (on) CallAudio.Route.SPEAKER else CallAudio.Route.EARPIECE)
+            CallAudio.apply(
+                it,
+                if (on || inVideo) CallAudio.Route.SPEAKER else CallAudio.Route.EARPIECE
+            )
         }
     }
 
@@ -563,6 +686,9 @@ object CallEngine {
         micOn = false
         cameraOn = false
         screenSharing = false
+        cameraBeforeShare = false
+        routeBeforeShare = null
+        startedAsVideo = false
         localVideo = null
         remoteFeeds = emptyList()
         speaking = emptySet()
@@ -721,6 +847,11 @@ object CallEngine {
     }
 
     private fun refresh(r: Room) {
+        refreshTracks(r)
+        keepVideoOffEarpiece()
+    }
+
+    private fun refreshTracks(r: Room) {
         // Falls back to the warm track, which is the same camera before it has been
         // published. Without that, any room event arriving in the gap between
         // opening the camera and publishing it would blank the self-view.
@@ -743,7 +874,9 @@ object CallEngine {
         remoteFeeds = r.remoteParticipants.values.map { p: Participant ->
             // Their screen before their face. Somebody sharing it is showing it, and
             // it is the thing being talked about.
-            val tracks = p.videoTrackPublications.filter { it.second is VideoTrack }
+            // A muted camera is no picture: its last frame would sit there frozen.
+            // It is muted while they share their screen, and when they switch it off.
+            val tracks = p.videoTrackPublications.filter { it.second is VideoTrack && !it.first.muted }
             val shared = tracks.firstOrNull {
                 it.first.source == io.livekit.android.room.track.Track.Source.SCREEN_SHARE
             }
@@ -785,4 +918,6 @@ object CallEngine {
 
     /** How long after a screen share ends before the camera is opened again. */
     private const val CAMERA_RETURN_MS = 400L
+
+    private const val SHARE_TAG = "ScreenShare"
 }

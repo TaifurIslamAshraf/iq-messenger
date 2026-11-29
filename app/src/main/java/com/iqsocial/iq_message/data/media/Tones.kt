@@ -45,6 +45,31 @@ object Tones {
     fun connecting(context: Context): Uri = raw(context, R.raw.iq_connecting)
 
     /**
+     * A name for a notification channel that changes exactly when its sound would
+     * stop playing.
+     *
+     * Handing the channel the sound by name is not enough. Android turns
+     * `android.resource://<package>/raw/<name>` into the resource's **number** when
+     * the channel is created, and keeps that number for the life of the install.
+     * Numbers are assigned per build: add a new kind of resource and every raw
+     * file moves - here from `0x7f0a….` to `0x7f0d….` - and every channel made
+     * before is left pointing at something that is not a sound. The ringtone, the
+     * message sound and the alert sound all went silent that way, at once.
+     *
+     * A channel cannot be given a new sound, and one deleted and created again
+     * under the same id comes back with its old settings - so the id itself has to
+     * change. Built from the sound's current number, it does so by itself on the
+     * build that moved it, and never otherwise.
+     */
+    fun channelTag(id: Int): String = Integer.toHexString(id)
+
+    /** The tag for channels that play [notification]. */
+    val notifyTag: String get() = channelTag(R.raw.iq_notify)
+
+    /** The tag for the channel that plays [ringtone]. */
+    val ringTag: String get() = channelTag(R.raw.iq_ringtone)
+
+    /**
      * `android.resource://<package>/raw/<name>`, by name and not by number.
      *
      * The numeric form is the one everybody writes, and it is a trap for anything

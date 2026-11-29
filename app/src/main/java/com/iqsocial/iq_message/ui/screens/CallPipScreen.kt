@@ -1,5 +1,6 @@
 package com.iqsocial.iq_message.ui.screens
 
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -84,7 +85,44 @@ fun CallPipScreen() {
             .background(Color.Black),
         contentAlignment = Alignment.Center
     ) {
-        if (picture != null) {
+        if (CallEngine.screenSharing) {
+            // Sharing, minimised: what is going on above, who with below - the
+            // same as Messenger's window, so it is not mistaken for a frozen call.
+            Column(Modifier.fillMaxSize()) {
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .background(Color(0xFF7A1B2E)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "You're sharing your screen",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color.White,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(d.gapSm)
+                    )
+                }
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .background(Color(0xFF5A1322)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Avatar(
+                        person = Person(
+                            id = call?.peer?.uid.orEmpty(),
+                            name = call?.peer?.fullname.orEmpty().ifBlank { "Call" },
+                            handle = "",
+                            photo = call?.peer?.profilePicture.orEmpty()
+                        ),
+                        size = d.avatarMd
+                    )
+                }
+            }
+        } else if (picture != null) {
             CallVideo(track = picture, modifier = Modifier.fillMaxSize())
         } else {
             Column(
