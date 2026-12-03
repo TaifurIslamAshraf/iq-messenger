@@ -77,6 +77,12 @@ androidx-camera-view = { group = "androidx.camera", name = "camera-view", versio
 media3-exoplayer = { group = "androidx.media3", name = "media3-exoplayer", version.ref = "media3" }
 media3-exoplayer-hls = { group = "androidx.media3", name = "media3-exoplayer-hls", version.ref = "media3" }
 media3-ui = { group = "androidx.media3", name = "media3-ui", version.ref = "media3" }
+# Sending video. A picked video is re-encoded to the standard size (720p, H.264)
+# before it goes up; Transformer is the same Media3 as the player, so it uses the
+# phone's hardware encoder and adds no second media stack. Effect holds the resize
+# and the frame-rate cap it applies.
+media3-transformer = { group = "androidx.media3", name = "media3-transformer", version.ref = "media3" }
+media3-effect = { group = "androidx.media3", name = "media3-effect", version.ref = "media3" }
 
 [plugins]
 ksp = { id = "com.google.devtools.ksp", version.ref = "ksp" }

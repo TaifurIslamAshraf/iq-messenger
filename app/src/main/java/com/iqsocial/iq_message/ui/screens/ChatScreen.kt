@@ -1248,6 +1248,12 @@ fun ChatScreen(
         val authToken = token ?: return
         threadError = null
         scope.launch {
+            // Size first: a video over the limit is refused here, at once, rather
+            // than copied in full and then refused by the queue.
+            MediaPreparer.refusal(context, uri)?.let {
+                threadError = it
+                return@launch
+            }
             // Measured here rather than in the queue so the bubble is the right
             // shape from its first frame; the queue would only learn it after the
             // file had been read, which is a visible jump.
@@ -3029,6 +3035,7 @@ private fun UploadQueue.Outgoing.toBubble(): Message = Message(
     time = when {
         failed -> "not sent"
         waiting -> "waiting for a connection"
+        compressing -> "compressing"
         else -> "sending"
     },
     fromMe = true,

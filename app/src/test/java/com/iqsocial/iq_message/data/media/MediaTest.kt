@@ -2,6 +2,7 @@ package com.iqsocial.iq_message.data.media
 
 import com.iqsocial.iq_message.ui.screens.clock
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -67,10 +68,56 @@ class MediaPreparerTest {
     @Test
     fun `the limits are the ones the spec sets`() {
         assertEquals(20L * 1024 * 1024, MediaPreparer.Kind.IMAGE.maxBytes)
-        assertEquals(100L * 1024 * 1024, MediaPreparer.Kind.VIDEO.maxBytes)
+        assertEquals(300L * 1024 * 1024, MediaPreparer.Kind.VIDEO.maxBytes)
         assertEquals(16L * 1024 * 1024, MediaPreparer.Kind.VOICE.maxBytes)
         assertEquals(100L * 1024 * 1024, MediaPreparer.Kind.AUDIO.maxBytes)
         assertEquals(100L * 1024 * 1024, MediaPreparer.Kind.DOCUMENT.maxBytes)
+    }
+}
+
+/** Which videos are brought down to the standard size, and which go as they are. */
+class VideoCompressorTest {
+
+    private val mb = 1024L * 1024
+
+    @Test
+    fun `a video up to 300 MB is accepted and one over it is refused`() {
+        assertNull(MediaPreparer.overLimit(MediaPreparer.Kind.VIDEO, 300 * mb))
+        val message = MediaPreparer.overLimit(MediaPreparer.Kind.VIDEO, 300 * mb + 1)
+        assertNotNull(message)
+        assertTrue("should name the limit, was: $message", message!!.contains("300 MB"))
+    }
+
+    @Test
+    fun `anything over 720p is compressed whatever its bitrate`() {
+        // 1080p and 4K, landscape and portrait, even when small for their length.
+        assertTrue(VideoCompressor.needsCompressing(1920, 1080, 60_000, 5 * mb))
+        assertTrue(VideoCompressor.needsCompressing(1080, 1920, 60_000, 5 * mb))
+        assertTrue(VideoCompressor.needsCompressing(3840, 2160, 10_000, 50 * mb))
+    }
+
+    @Test
+    fun `a 720p video at a camera's bitrate is compressed`() {
+        // A minute of 720p at 10 Mbps is about 72 MB; the standard is about 15.
+        assertTrue(VideoCompressor.needsCompressing(1280, 720, 60_000, 72 * mb))
+    }
+
+    @Test
+    fun `a video already at the standard size goes as it is`() {
+        // A minute at 2 Mbps of video plus audio is about 15 MB.
+        assertFalse(VideoCompressor.needsCompressing(1280, 720, 60_000, 15 * mb))
+        assertFalse(VideoCompressor.needsCompressing(640, 360, 60_000, 8 * mb))
+    }
+
+    @Test
+    fun `a video only a little over the standard is not re-encoded`() {
+        // About 2.6 Mbps in all: inside the allowance, so not worth the quality.
+        assertFalse(VideoCompressor.needsCompressing(720, 1280, 60_000, 19 * mb))
+    }
+
+    @Test
+    fun `a small video of unknown length is left alone`() {
+        assertFalse(VideoCompressor.needsCompressing(1280, 720, 0, 200 * mb))
     }
 }
 
