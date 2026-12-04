@@ -1,5 +1,6 @@
 package com.iqsocial.iq_message
 
+import com.iqsocial.iq_message.ui.screens.DeleteAccountScreen
 import android.net.Uri
 import android.app.Activity
 import android.content.Context
@@ -174,6 +175,9 @@ sealed interface Route {
     data object Referrals : Route
     data object Privacy : Route
     data object Notifications : Route
+
+    /** Asking for the account to be deleted. */
+    data object DeleteAccount : Route
 
     /**
      * Cropping a picture that has just been chosen, before it goes anywhere.
@@ -774,6 +778,63 @@ fun IqApp(
             }
         }
 
+        /**
+         * Signing out, and everything this account left on the phone with it.
+         *
+         * One function for both ways out: the Log out row, and an account that has
+         * just been scheduled for deletion - whose token the server has already
+         * stopped accepting, and whose messages and pictures must not stay behind
+         * for whoever signs in next.
+         */
+        val signOut: () -> Unit = {
+            // Before the session goes: unregistering needs the token it
+            // is about to discard, and without it this account keeps
+            // ringing a phone that has signed out of it.
+            session.token?.let { PushTokens.unregister(it) }
+            CallCenter.clear()
+            auth.logout()
+            ContactsRepository.clear()
+            PeopleRepository.clear()
+            MeRepository.clear()
+            // Settings belong to the account, not the install, so the
+            // next person to sign in on this phone must not inherit
+            // them - least of all a notification preview, which decides
+            // how much of their messages reaches the lock screen.
+            SettingsRepository.clear()
+            // Who was online while this account was signed in is
+            // that account's business and nobody else's.
+            PresenceRepository.clear()
+            // And what the people this account talked to allow it
+            // to screenshot. A privacy answer belongs to the pair
+            // of accounts it was asked about, not to the phone.
+            PeerPrivacy.forget()
+            ChatRepository.clear()
+            // And the copy on disk. Everything above empties memory;
+            // this account's messages would otherwise still be here
+            // for whoever signs in next.
+            scope.launch { ChatMessages.wipe(context) }
+            // The system is still holding a request to empty a queue
+            // that is about to be emptied by other means, for an
+            // account that will not be signed in when it runs.
+            OutboxWork.cancel(context)
+            // And the three places an account's content lives
+            // outside that database: pictures decoded to disk,
+            // waveforms this phone measured, and the bytes of
+            // anything still on its way up. Emptying the tables and
+            // leaving these would be tidying the room and locking
+            // the contents in a drawer.
+            MediaCache.clear()
+            RemoteImage.clear()
+            VoiceWaveforms.clear()
+            UploadQueue.clear(context)
+            KnownPeople.clear()
+            ChatHeads.clear()
+            ReelsFeed.clear()
+            ChatSocket.disconnect()
+            SocketAlerts.stop()
+            nav.replaceAll(Route.Login)
+        }
+
         AnimatedContent(
             targetState = nav.current,
             transitionSpec = {
@@ -889,54 +950,8 @@ fun IqApp(
                         },
                         onPrivacy = { nav.push(Route.Privacy) },
                         onNotifications = { nav.push(Route.Notifications) },
-                        onLogOut = {
-                            // Before the session goes: unregistering needs the token it
-                            // is about to discard, and without it this account keeps
-                            // ringing a phone that has signed out of it.
-                            session.token?.let { PushTokens.unregister(it) }
-                            CallCenter.clear()
-                            auth.logout()
-                            ContactsRepository.clear()
-                            PeopleRepository.clear()
-                            MeRepository.clear()
-                            // Settings belong to the account, not the install, so the
-                            // next person to sign in on this phone must not inherit
-                            // them - least of all a notification preview, which decides
-                            // how much of their messages reaches the lock screen.
-                            SettingsRepository.clear()
-                            // Who was online while this account was signed in is
-                            // that account's business and nobody else's.
-                            PresenceRepository.clear()
-                            // And what the people this account talked to allow it
-                            // to screenshot. A privacy answer belongs to the pair
-                            // of accounts it was asked about, not to the phone.
-                            PeerPrivacy.forget()
-                            ChatRepository.clear()
-                            // And the copy on disk. Everything above empties memory;
-                            // this account's messages would otherwise still be here
-                            // for whoever signs in next.
-                            scope.launch { ChatMessages.wipe(context) }
-                            // The system is still holding a request to empty a queue
-                            // that is about to be emptied by other means, for an
-                            // account that will not be signed in when it runs.
-                            OutboxWork.cancel(context)
-                            // And the three places an account's content lives
-                            // outside that database: pictures decoded to disk,
-                            // waveforms this phone measured, and the bytes of
-                            // anything still on its way up. Emptying the tables and
-                            // leaving these would be tidying the room and locking
-                            // the contents in a drawer.
-                            MediaCache.clear()
-                            RemoteImage.clear()
-                            VoiceWaveforms.clear()
-                            UploadQueue.clear(context)
-                            KnownPeople.clear()
-                            ChatHeads.clear()
-                            ReelsFeed.clear()
-                            ChatSocket.disconnect()
-                            SocketAlerts.stop()
-                            nav.replaceAll(Route.Login)
-                        }
+                        onLogOut = signOut,
+                        onDeleteAccount = { nav.push(Route.DeleteAccount) }
                     )
 
                     // Signing in is the moment the address book becomes useful, so the
@@ -993,6 +1008,11 @@ fun IqApp(
                 Route.Referrals -> ReferralsScreen(onBack = { nav.pop() })
 
                 Route.Notifications -> NotificationsScreen(onBack = { nav.pop() })
+
+                Route.DeleteAccount -> DeleteAccountScreen(
+                    onBack = { nav.pop() },
+                    onDeleted = signOut
+                )
 
                 Route.PeopleSearch -> PeopleSearchScreen(
                     onBack = { nav.pop() },
@@ -1238,7 +1258,8 @@ private fun HomeShell(
     onCrop: (Uri, ProfileImage) -> Unit,
     onPrivacy: () -> Unit,
     onNotifications: () -> Unit,
-    onLogOut: () -> Unit
+    onLogOut: () -> Unit,
+    onDeleteAccount: () -> Unit
 ) {
     // Same reason as the chat screen: the window keeps its full height when the
     // keyboard opens, so the shell insets itself and the tab bar rides above it
@@ -1293,6 +1314,7 @@ private fun HomeShell(
                 HomeTab.Settings -> ProfileScreen(
                     onBack = { onTabChange(HomeTab.Chats) },
                     onLogOut = onLogOut,
+                    onDeleteAccount = onDeleteAccount,
                     onEditProfile = onEditProfile,
                     onQrCode = onQrCode,
                     onReferrals = onReferrals,

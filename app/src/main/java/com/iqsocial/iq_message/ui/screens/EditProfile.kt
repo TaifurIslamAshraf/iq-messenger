@@ -562,7 +562,7 @@ fun NotificationsScreen(onBack: () -> Unit) {
 
 /** Back, and where you are. The same strip on all three screens. */
 @Composable
-private fun ScreenHeader(title: String, onBack: () -> Unit) {
+internal fun ScreenHeader(title: String, onBack: () -> Unit) {
     val d = IqTheme.dimens
     Column(Modifier.fillMaxWidth().background(Paper)) {
         Row(

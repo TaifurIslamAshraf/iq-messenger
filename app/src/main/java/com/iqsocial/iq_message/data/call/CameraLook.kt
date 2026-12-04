@@ -57,6 +57,23 @@ object CameraLook {
     var smoothNow: Float = DEFAULT_SMOOTH
         private set
 
+    /**
+     * Brightening the room's light asks for, on top of whatever was chosen by hand.
+     *
+     * Set from the light sensor while a call has its camera on - see
+     * `AutoLowLightLift` - and nothing in good light. The camera's own exposure is
+     * the first answer to a dark room; this is the second, for when the sensor is
+     * already as open as it goes and the face is still in shadow.
+     */
+    @Volatile
+    var autoLift: Float = 0f
+        private set
+
+    fun setAutoLift(value: Float) {
+        autoLift = value.coerceIn(0f, 1f)
+        brightnessNow = maxOf(brightness, autoLift)
+    }
+
     /** True when there is nothing to do, which is the fast path through the filter. */
     val off: Boolean get() = brightnessNow <= 0.01f && smoothNow <= 0.01f
 
@@ -72,7 +89,7 @@ object CameraLook {
     fun setBrightness(value: Float, context: Context? = null) {
         val held = value.coerceIn(0f, 1f)
         brightness = held
-        brightnessNow = held
+        brightnessNow = maxOf(held, autoLift)
         context?.save(KEY_BRIGHTNESS, held)
     }
 

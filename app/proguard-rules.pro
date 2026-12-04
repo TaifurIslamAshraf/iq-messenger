@@ -19,3 +19,14 @@
 # The line numbers are worth keeping; the original file names are not, and leaving
 # them in hands out the source layout.
 -renamesourcefileattribute SourceFile
+# TunedCamera2Capturer reads these WebRTC session fields by name to send the camera
+# its low-light request; renamed, it would quietly fall back to WebRTC's own.
+-keepclassmembers class livekit.org.webrtc.Camera2Session {
+    private android.hardware.camera2.CameraDevice cameraDevice;
+    private android.hardware.camera2.CameraCaptureSession captureSession;
+    private android.view.Surface surface;
+    private android.hardware.camera2.CameraCharacteristics cameraCharacteristics;
+    private final android.os.Handler cameraThreadHandler;
+    private int fpsUnitFactor;
+    private livekit.org.webrtc.CameraEnumerationAndroid$CaptureFormat captureFormat;
+}

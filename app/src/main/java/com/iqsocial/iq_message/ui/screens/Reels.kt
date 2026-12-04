@@ -133,14 +133,24 @@ fun ReelsStrip(onOpen: (Int) -> Unit) {
                     )
                 }
             } else {
-                // A taste, not the feed: the first few, and the rest in the viewer,
-                // which goes on past them and loads more as it goes. The strip asks
-                // for no further pages of its own.
-                itemsIndexed(
-                    reels.take(STRIP_MAX),
-                    key = { _, reel -> reel.id }
-                ) { index, reel ->
+                // The feed, five at a time: the next page is asked for as the end
+                // of what is loaded comes into view, so scrolling the strip keeps
+                // going for as long as there are reels.
+                itemsIndexed(reels, key = { _, reel -> reel.id }) { index, reel ->
                     ReelCard(reel) { onOpen(index) }
+                    if (index >= reels.size - MORE_WHEN_WITHIN) {
+                        LaunchedEffect(reels.size) { ReelsFeed.loadMore(token) }
+                    }
+                }
+                // A card's worth of shimmer at the end while the next page loads.
+                if (ReelsFeed.loading && reels.isNotEmpty()) {
+                    item(key = "more") {
+                        Box(
+                            Modifier
+                                .size(CARD_WIDTH, CARD_HEIGHT)
+                                .shimmer(RoundedCornerShape(d.radiusMd))
+                        )
+                    }
                 }
             }
         }
@@ -677,5 +687,5 @@ private val Reel.shape: Float
     get() = if (width > 0 && height > 0) width.toFloat() / height else ratio
 private const val CARDS_WHILE_LOADING = 5
 
-/** Reels shown in the home strip, at most. */
-private const val STRIP_MAX = 5
+/** How close to the end of the strip the next page is asked for. */
+private const val MORE_WHEN_WITHIN = 2

@@ -1,6 +1,13 @@
 package com.iqsocial.iq_message.data.media
 
-import android.media.MediaPlayer
+import android.content.Context
+import android.net.Uri
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -77,7 +84,13 @@ object VoicePlayer {
     var progress by mutableFloatStateOf(0f)
         private set
 
-    private var player: MediaPlayer? = null
+    /**
+     * ExoPlayer, not `MediaPlayer`. Voice notes are Opus in Ogg now, and the
+     * platform player only reads that from Android 10 on - a note sent from a new
+     * phone was silence on an Android 9 one. ExoPlayer brings its own Ogg reader,
+     * so every note plays on every phone, the older AAC ones included.
+     */
+    private var player: ExoPlayer? = null
 
     /** The poll, which lives exactly as long as the sound does. */
     private var ticker: Job? = null
@@ -101,7 +114,9 @@ object VoicePlayer {
      * a slow note used to start two downloads of the same message into the same path,
      * each writing over the other.
      */
-    fun toggle(cacheDir: File, token: String?, messageId: String) {
+    fun toggle(context: Context, token: String?, messageId: String) {
+        val app = context.applicationContext
+        val cacheDir = app.cacheDir
         if (playingId == messageId || loadingId == messageId) {
             stop()
             return
@@ -119,7 +134,7 @@ object VoicePlayer {
         fetch = scope.launch {
             try {
                 val file = cache(cacheDir, token, messageId)
-                if (file == null || !start(file, messageId)) failedId = messageId
+                if (file == null || !start(app, file, messageId)) failedId = messageId
             } finally {
                 // Only while it is still ours: by the time a cancelled fetch reaches
                 // here, the id may already belong to the note tapped instead.
@@ -141,16 +156,33 @@ object VoicePlayer {
      * Separate from [stop] because this runs *inside* the fetch, and calling `stop()`
      * from there would cancel the very job that called it.
      */
-    private fun start(file: File, messageId: String): Boolean = runCatching {
-        val created = MediaPlayer()
-        created.setDataSource(file.absolutePath)
-        // Deliberately NOT inside an `apply` on the player: an unqualified
-        // stop() in there binds to MediaPlayer.stop(), which halts the audio
-        // but never clears playingId - so the bubble kept its stop icon
-        // forever once a message finished.
-        created.setOnCompletionListener { stop() }
+    private fun start(context: Context, file: File, messageId: String): Boolean = runCatching {
+        val created = ExoPlayer.Builder(context).build()
+        created.setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_SPEECH)
+                .build(),
+            /* handleAudioFocus = */ true
+        )
+        // Not inside an `apply` on the player: an unqualified stop() in there
+        // would be the player's own, which halts the audio but never clears
+        // playingId - and the bubble would keep its stop icon for ever.
+        created.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_ENDED && player === created) stop()
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                if (player !== created) return
+                val id = playingId
+                stop()
+                failedId = id
+            }
+        })
+        created.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
         created.prepare()
-        created.start()
+        created.playWhenReady = true
         player = created
         playingId = messageId
         watch(created)
@@ -164,14 +196,17 @@ object VoicePlayer {
      * native code. A file that reports no duration - some recordings do - simply
      * has no progress to show, which is better than dividing by zero.
      */
-    private fun watch(sound: MediaPlayer) {
+    private fun watch(sound: ExoPlayer) {
         ticker?.cancel()
-        val total = runCatching { sound.duration }.getOrDefault(0)
-        if (total <= 0) return
         ticker = scope.launch {
             while (isActive && player === sound) {
-                val at = runCatching { sound.currentPosition }.getOrDefault(0)
-                progress = (at.toFloat() / total).coerceIn(0f, 1f)
+                // Asked each time: ExoPlayer learns the length once it has read
+                // the file, a moment after it starts, and answers TIME_UNSET until
+                // then. Cheap to ask - it is not a call into native code.
+                val total = sound.duration
+                if (total != C.TIME_UNSET && total > 0) {
+                    progress = (sound.currentPosition.toFloat() / total).coerceIn(0f, 1f)
+                }
                 delay(50)
             }
         }
@@ -200,7 +235,7 @@ object VoicePlayer {
     private suspend fun cache(cacheDir: File, token: String, messageId: String): File? =
         withContext(Dispatchers.IO) {
             val safe = messageId.filter { it.isLetterOrDigit() || it == '_' || it == '-' }
-            val target = File(cacheDir, "voice_$safe.m4a")
+            val target = File(cacheDir, "voice_$safe.audio")
             if (target.exists() && target.length() > 0) return@withContext target
 
             val attempt = runCatching {

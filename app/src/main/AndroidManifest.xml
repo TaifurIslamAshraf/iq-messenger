@@ -85,6 +85,11 @@
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
+    <!-- Saving a chat photo or video to the gallery. Android 10 and up write through
+         MediaStore and need nothing; only 7-9 have to ask. -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
 
     <!-- The IQ Social app, whose signed-in account the login screen offers to continue as (MainAppAccount). -->
     <queries>

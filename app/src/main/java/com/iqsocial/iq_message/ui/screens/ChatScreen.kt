@@ -1897,7 +1897,9 @@ fun ChatScreen(
             // What the bubble already has, so the screen is never blank while the
             // full file is fetched.
             placeholder = MediaCache.peek(shot.id) ?: MediaCache.peekTiny(shot.id),
-            aspect = shot.mediaAspect,
+            // Your own media is always yours to save. The peer's only when they
+            // allow screenshots - the same line SecureScreen above holds.
+            canSave = shot.fromMe || peerAllows,
             onDismiss = { viewing = null }
         )
     }
@@ -3029,6 +3031,7 @@ private fun UploadQueue.Outgoing.toBubble(): Message = Message(
     time = when {
         failed -> "not sent"
         waiting -> "waiting for a connection"
+        compressing >= 0f -> "compressing video"
         else -> "sending"
     },
     fromMe = true,
@@ -3040,7 +3043,9 @@ private fun UploadQueue.Outgoing.toBubble(): Message = Message(
     mediaKind = kind,
     mediaAspect = aspect,
     localUri = uri.toString(),
-    uploadProgress = progress,
+    // The ring fills once for compressing and again for sending; the label under
+    // the bubble says which.
+    uploadProgress = if (compressing >= 0f) compressing else progress,
     uploadFailed = failed,
     status = if (failed) DeliveryStatus.FAILED else DeliveryStatus.SENDING,
     createdAt = startedAt,
@@ -4172,7 +4177,7 @@ private fun VoiceBubble(message: Message) {
                     // down the button stays live, because a tap then means "never
                     // mind" - the one thing a spinner on its own cannot offer.
                     .clickable(enabled = !sending) {
-                        VoicePlayer.toggle(context.cacheDir, token, message.id)
+                        VoicePlayer.toggle(context, token, message.id)
                     },
                 contentAlignment = Alignment.Center
             ) {

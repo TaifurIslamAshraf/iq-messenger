@@ -171,9 +171,17 @@ object CallEngine {
      * muted rather than failing it: being in a call you cannot speak on is recoverable,
      * and being dropped from one is not.
      */
-    fun connect(context: Context, connection: CallConnection, video: Boolean) {
+    fun connect(
+        context: Context,
+        connection: CallConnection,
+        video: Boolean,
+        /** Three or more people: see [roomOptions] for what that changes. */
+        group: Boolean = false
+    ) {
         if (room != null) return
         leaving = false
+        // Also here: a call can be joined from a push before init has run.
+        TunedCameraProvider.register()
         // LiveKit's own audio handling is switched off. By default it runs Twilio's
         // AudioSwitch, which on joining picks an output from its own list -
         // Bluetooth, wired, **speakerphone**, earpiece, in that order - and so put
@@ -183,6 +191,7 @@ object CallEngine {
         // so it is the only one now.
         val created = LiveKit.create(
             appContext = context.applicationContext,
+            options = roomOptions(group),
             overrides = io.livekit.android.LiveKitOverrides(
                 audioOptions = io.livekit.android.AudioOptions(
                     audioHandler = io.livekit.android.audio.NoAudioHandler()
@@ -902,10 +911,60 @@ object CallEngine {
         val screen: Boolean = false
     )
 
+    /**
+     * How the picture is captured, encoded and sent.
+     *
+     * - **One layer for a call between two.** Simulcast sends the same camera
+     *   three times over at three sizes, so a server can hand each viewer the one
+     *   that suits them. With one viewer there is nobody to choose for: it was
+     *   three encodes on the phone and two of them wasted. A group call - three
+     *   or more - keeps it, because there the viewers do differ.
+     * - **720p at 30 fps, at most 1.5 Mbps.** A ceiling, not a target: WebRTC's
+     *   own bandwidth estimate still brings bitrate, then size and frame rate,
+     *   down on a weak connection. Was 540p / 800 kbps; raised for a sharper
+     *   picture on good networks.
+     * - **VP8**, not H.264. H.264 was tried for its hardware encoders and froze
+     *   calls: WebRTC scales a hardware H.264 encoder down hard - the Redmi's went
+     *   to 160x284 - and rebuilds it at every new size, and each rebuild is a
+     *   stop while the other side waits for a fresh keyframe.
+     * - **Dynacast for group calls only, adaptive stream off.** Adaptive stream
+     *   has the viewing phone tell the server how big the picture is and whether
+     *   it is on screen at all. On the OPPO it got that wrong: the picture
+     *   arrived at 160x284 and stopped for fifteen seconds at a time - a frozen
+     *   call - while the view was plainly on screen. With one viewer there are no
+     *   layers to choose between anyway, so dynacast only earns its keep in a
+     *   group call, where it stops layers nobody is watching.
+     *
+     * Decided when the room is made. A direct call that has people added later
+     * keeps its single layer for the rest of the call.
+     */
+    private fun roomOptions(group: Boolean): io.livekit.android.RoomOptions {
+        val encoding = io.livekit.android.room.track.VideoEncoding(
+            /* maxBitrate = */ VIDEO_MAX_BITRATE,
+            /* maxFps = */ VIDEO_FPS
+        )
+        return io.livekit.android.RoomOptions(
+            adaptiveStream = false,
+            dynacast = group,
+            videoTrackCaptureDefaults = io.livekit.android.room.track.LocalVideoTrackOptions(
+                captureParams = io.livekit.android.room.track.VideoCaptureParameter(
+                    VIDEO_WIDTH, VIDEO_HEIGHT, VIDEO_FPS
+                )
+            ),
+            videoTrackPublishDefaults = io.livekit.android.room.participant.VideoTrackPublishDefaults(
+                videoEncoding = encoding,
+                simulcast = group,
+                videoCodec = io.livekit.android.room.track.VideoCodec.VP8.codecName
+            )
+        )
+    }
+
     /** Called once at start-up, so routing can be set without a context to hand. */
     fun init(context: Context) {
         appContext = context.applicationContext
         CallAudio.init(context)
+        // The camera that looks after faces in poor light, for every camera track.
+        TunedCameraProvider.register()
     }
 
     /**
@@ -915,6 +974,14 @@ object CallEngine {
      * that nobody sits watching a call that has already ended.
      */
     private const val EMPTY_ROOM_MS = 6_000L
+
+    /** The camera's picture: 720p (the long side is the width the camera reports). */
+    private const val VIDEO_WIDTH = 1280
+    private const val VIDEO_HEIGHT = 720
+    private const val VIDEO_FPS = 30
+
+    /** Ceiling on what the camera is sent at, in bits per second. */
+    private const val VIDEO_MAX_BITRATE = 1_500_000
 
     /** How long after a screen share ends before the camera is opened again. */
     private const val CAMERA_RETURN_MS = 400L

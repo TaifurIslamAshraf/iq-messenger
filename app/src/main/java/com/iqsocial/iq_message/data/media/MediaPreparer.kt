@@ -108,9 +108,9 @@ object MediaPreparer {
      * [hd] sends the picture as it was taken. Off, a photo bigger than
      * [PhotoQuality.MAX_EDGE] on its longest side is shrunk to fit inside it first.
      *
-     * Only photos. A video shrunk the same way would need re-encoding, which is
-     * minutes of work and a different problem; a document that is "compressed" is a
-     * corrupted document.
+     * Only photos here. A video is made smaller before it reaches this, by
+     * [VideoCompressor] in the upload queue, because that is a re-encode with its
+     * own progress; a document that is "compressed" is a corrupted document.
      */
     suspend fun prepare(
         context: Context,
@@ -261,7 +261,7 @@ object MediaPreparer {
     fun voice(file: java.io.File, durationMs: Long, waveform: List<Int>): JSONObject =
         JSONObject()
             .put("kind", Kind.VOICE.value)
-            .put("mime_type", "audio/mp4")
+            .put("mime_type", voiceMime(file))
             .put("size", file.length())
             .put("duration_ms", durationMs)
             .apply {
@@ -279,11 +279,15 @@ object MediaPreparer {
      * a photo; only the measuring differs, and that has already happened by the time
      * the recorder hands this over.
      */
+    /** Opus in Ogg from Android 10 on, AAC in MP4 before - see VoiceRecorder. */
+    private fun voiceMime(file: java.io.File): String =
+        if (file.name.endsWith(".ogg", ignoreCase = true)) "audio/ogg" else "audio/mp4"
+
     fun voiceUpload(file: java.io.File, durationMs: Long, waveform: List<Int>): Prepared =
         Prepared(
             uri = Uri.fromFile(file),
             kind = Kind.VOICE,
-            mimeType = "audio/mp4",
+            mimeType = voiceMime(file),
             size = file.length(),
             body = voice(file, durationMs, waveform)
         )

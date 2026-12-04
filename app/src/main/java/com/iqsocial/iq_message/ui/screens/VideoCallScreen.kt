@@ -210,6 +210,8 @@ fun VideoCallScreen(
         LaunchedEffect(cameraOn) { if (!cameraOn) ringOn = false }
         val lightOffered = cameraOn && (dark || ringOn)
         FullBrightness(active = ringOn)
+        // The picture brightened by however dark the room is, with the camera on.
+        AutoLowLightLift(active = cameraOn)
 
         // The light is for your own face, so turning it on puts your own camera
         // in the clear middle of it, where you can see what the light is doing.

@@ -133,6 +133,19 @@ object IqIcons {
         }
     }
 
+    /** An arrow down onto a tray: save to the phone. */
+    val Download = icon("Download") {
+        line {
+            moveTo(12f, 3.8f); lineTo(12f, 14.6f)
+            moveTo(7.4f, 10.2f); lineTo(12f, 14.8f); lineTo(16.6f, 10.2f)
+            moveTo(4.6f, 15.8f); lineTo(4.6f, 17.6f)
+            arcToRelative(2.6f, 2.6f, 0f, false, false, 2.6f, 2.6f)
+            lineTo(16.8f, 20.2f)
+            arcToRelative(2.6f, 2.6f, 0f, false, false, 2.6f, -2.6f)
+            lineTo(19.4f, 15.8f)
+        }
+    }
+
     val Search = icon("Search") {
         line {
             circle(10.6f, 10.6f, 6.9f)

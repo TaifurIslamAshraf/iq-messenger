@@ -75,6 +75,12 @@ object UploadQueue {
         val durationMs: Long = 0L,
         val waveform: List<Int> = emptyList(),
         /**
+         * 0..1 while a video is being made smaller before it goes, -1 otherwise.
+         * Its own figure rather than folded into [progress]: compressing and sending
+         * are two waits, and the bubble says which one it is in.
+         */
+        val compressing: Float = -1f,
+        /**
          * When it was picked.
          *
          * Fixed at that moment rather than read when the bubble is built: the bubble
@@ -130,6 +136,17 @@ object UploadQueue {
             if (at >= 0) outgoing[at] = block(outgoing[at])
         }
     }
+
+    /**
+     * Uploads that are going right now, as opposed to merely on the list.
+     *
+     * The list holds the ones waiting for a connection and the refused ones too,
+     * so it cannot answer "is this one already being sent". Asking it that was the
+     * bug: [resumeNow] skipped everything on the list, which made a voice note or
+     * a file sent with no signal wait for ever - the network came back, resume was
+     * called, and it walked straight past the one upload it was called for.
+     */
+    private val running = java.util.Collections.synchronizedSet(HashSet<String>())
 
     private fun addOutgoing(item: Outgoing) {
         synchronized(lock) { outgoing += item }
@@ -377,7 +394,18 @@ object UploadQueue {
     suspend fun resumeNow(context: Context, token: String) {
         val app = context.applicationContext
         for (row in ChatStore.of(app).chats().uploads()) {
-            if (outgoing.any { it.clientId == row.clientId }) continue
+            // Already going: leave it be.
+            if (row.clientId in running) continue
+            val listed = outgoing.firstOrNull { it.clientId == row.clientId }
+            // Refused by the server, not held up by the network: that one waits
+            // for the person to press retry, as it always did.
+            if (listed != null && listed.failed && !listed.waiting) continue
+            if (listed != null) {
+                // Waiting for a connection, and here it is. Its bubble is already
+                // on screen, so it only has to be started again.
+                run(app, token, row.clientId)
+                continue
+            }
             if (!File(row.path).exists()) {
                 // The cache was cleared under us. Nothing can be done for it,
                 // and keeping the row would mean trying again for ever.
@@ -429,132 +457,159 @@ object UploadQueue {
     }
 
     private suspend fun run(context: Context, token: String, clientId: String) {
-        fun update(block: (Outgoing) -> Outgoing) = change(clientId, block)
+        // One run per upload at a time, however many ways it is asked for -
+        // the network coming back and the socket reconnecting can both say so.
+        if (!running.add(clientId)) return
+        try {
+            fun update(block: (Outgoing) -> Outgoing) = change(clientId, block)
 
-        /**
-         * Marks the entry, telling apart "refused" from "not tried yet".
-         *
-         * An upload with no network has not failed, and showing it in red with a
-         * retry button would be the app blaming somebody for being in a lift. It
-         * waits instead, and the next reconnect picks it up.
-         */
-        fun stop(message: String, offline: Boolean) {
-            if (offline) update { it.copy(waiting = true, error = "") }
-            else update { it.copy(failed = true, waiting = false, error = message) }
-        }
+            /**
+             * Marks the entry, telling apart "refused" from "not tried yet".
+             *
+             * An upload with no network has not failed, and showing it in red with a
+             * retry button would be the app blaming somebody for being in a lift. It
+             * waits instead, and the next reconnect picks it up.
+             */
+            fun stop(message: String, offline: Boolean) {
+                if (offline) update { it.copy(waiting = true, error = "") }
+                else update { it.copy(failed = true, waiting = false, error = message) }
+            }
 
-        val dao = ChatStore.of(context).chats()
-        update { it.copy(waiting = false, failed = false, error = "") }
+            val dao = ChatStore.of(context).chats()
+            update { it.copy(waiting = false, failed = false, error = "") }
 
-        // Everything from here is driven by the row, which [hold] wrote before any
-        // of this started. A blank declaration on it means the bytes are held but
-        // not yet measured - the state a restart can land in.
-        val stored = dao.upload(clientId) ?: return
-        val row = if (stored.body.isNotBlank()) stored else {
-            val source = File(stored.path)
-            if (!source.exists()) {
-                // Held once and gone since: the cache was cleared, or a recording
-                // was deleted. Nothing to send and nothing to retry.
-                dao.dropUpload(clientId)
-                stop("That file is no longer there", offline = false)
+            // Everything from here is driven by the row, which [hold] wrote before any
+            // of this started. A blank declaration on it means the bytes are held but
+            // not yet measured - the state a restart can land in.
+            val stored = dao.upload(clientId) ?: return
+            val row = if (stored.body.isNotBlank()) stored else {
+                val source = File(stored.path)
+                if (!source.exists()) {
+                    // Held once and gone since: the cache was cleared, or a recording
+                    // was deleted. Nothing to send and nothing to retry.
+                    dao.dropUpload(clientId)
+                    stop("That file is no longer there", offline = false)
+                    return
+                }
+                // A video goes up smaller unless HD was on - the same switch, and the
+                // same reasoning, as a photo. Done before preparing, so the
+                // declaration, the thumbnail and the bytes sent all describe the
+                // smaller file. Whatever goes wrong in it, the original is sent.
+                val toSend = if (stored.kind == "video" && !stored.hd) {
+                    update { it.copy(compressing = 0f) }
+                    val smaller = VideoCompressor.compress(
+                        context,
+                        source,
+                        File(source.parentFile, "$clientId.small.mp4")
+                    ) { p -> update { it.copy(compressing = p) } }
+                    update { it.copy(compressing = -1f) }
+                    smaller ?: source
+                } else {
+                    source
+                }
+                val prepared = if (stored.kind == "voice") {
+                    MediaPreparer.voiceUpload(source, stored.durationMs, stored.waveform.toBars())
+                } else {
+                    MediaPreparer.prepare(context, Uri.fromFile(toSend), hd = stored.hd)
+                        .getOrElse {
+                            if (toSend != source) runCatching { toSend.delete() }
+                            stop(it.message ?: "Could not read that file", offline = false)
+                            return
+                        }
+                }
+                val ready = keep(context, stored, prepared)
+                // Copied into the kept file by now, or not needed.
+                if (toSend != source) runCatching { toSend.delete() }
+                if (ready == null) {
+                    stop("No room to keep that file", offline = false)
+                    return
+                }
+                dao.putUpload(ready)
+                // The raw copy has been measured and rewritten; only a recording, which
+                // was never copied, keeps the same file.
+                if (ready.path != stored.path) runCatching { source.delete() }
+                ready
+            }
+
+            update { it.copy(totalBytes = row.size) }
+            val file = File(row.path)
+
+            val created = when (val r = MediaApi.createUpload(token, JSONObject(row.body))) {
+                is ApiResult.Success -> r.data
+                is ApiResult.Failure -> {
+                    stop(r.message, r.offline)
+                    return
+                }
+            }
+
+            val put = MediaApi.putBytes(
+                target = created.upload,
+                size = row.size,
+                // putBytes already reports only on whole percents, so this does not
+                // rewrite the list on every buffer.
+                onProgress = { done -> update { it.copy(sentBytes = done) } }
+            ) {
+                // The kept bytes, which are the ones the declaration was measured from.
+                // The server presigned for that exact length, so reading the original
+                // again here would send a different number of them and be refused.
+                file.inputStream()
+            }
+            if (put is ApiResult.Failure) {
+                stop(put.message, put.offline)
                 return
             }
-            val prepared = if (stored.kind == "voice") {
-                MediaPreparer.voiceUpload(source, stored.durationMs, stored.waveform.toBars())
-            } else {
-                MediaPreparer.prepare(context, Uri.fromFile(source), hd = stored.hd)
-                    .getOrElse {
-                        stop(it.message ?: "Could not read that file", offline = false)
-                        return
-                    }
+
+            // Both have to be in storage before completing: the server answers 409 for
+            // a declared thumbnail that never arrived.
+            val thumbTarget = created.thumbnailUpload
+            val thumb = row.thumbPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() }
+            if (thumbTarget != null && thumb != null) {
+                val sent = MediaApi.putBytes(thumbTarget, thumb.length()) { thumb.inputStream() }
+                if (sent is ApiResult.Failure) {
+                    stop(sent.message, sent.offline)
+                    return
+                }
             }
-            val ready = keep(context, stored, prepared) ?: run {
-                stop("No room to keep that file", offline = false)
-                return
+
+            when (val done = MediaApi.complete(token, created.mediaId)) {
+                is ApiResult.Failure -> {
+                    stop(done.message, done.offline)
+                    return
+                }
+                is ApiResult.Success -> Unit
             }
-            dao.putUpload(ready)
-            // The raw copy has been measured and rewritten; only a recording, which
-            // was never copied, keeps the same file.
-            if (ready.path != stored.path) runCatching { source.delete() }
-            ready
-        }
 
-        update { it.copy(totalBytes = row.size) }
-        val file = File(row.path)
-
-        val created = when (val r = MediaApi.createUpload(token, JSONObject(row.body))) {
-            is ApiResult.Success -> r.data
-            is ApiResult.Failure -> {
-                stop(r.message, r.offline)
-                return
+            // The server has the bytes, so the message is handed to the outbox and this
+            // stops being an upload. From here it is a message like any other: it goes
+            // when the network allows, and it survives the app being killed because the
+            // store is holding it rather than this list.
+            if (row.kind == "voice") {
+                // We measured this one; keep the measurement rather than depending on
+                // the server echoing it back. Filed under the client id, which is what
+                // the message will carry until the server answers.
+                VoiceWaveforms.remember(clientId, row.waveform.toBars())
             }
+            Outbox.send(
+                context = context,
+                conversationId = row.conversationId,
+                clientId = clientId,
+                senderUid = SessionStore(context).load()?.uid.orEmpty(),
+                text = "",
+                replyToId = row.replyToId.takeIf { it.isNotBlank() },
+                mediaId = created.mediaId
+            )
+            dao.dropUpload(clientId)
+            // The kept copy has done its job; the bytes are on the server now.
+            runCatching { file.delete() }
+            runCatching { thumb?.delete() }
+            Sounds.sent(context)
+            ChatRepository.invalidate()
+            // The placeholder stays until the send lands, so the thread never shows a
+            // bubble with nothing in it. The outbox retires it through [handedOver].
+            update { it.copy(sentBytes = row.size, waiting = false) }
+        } finally {
+            running.remove(clientId)
         }
-
-        val put = MediaApi.putBytes(
-            target = created.upload,
-            size = row.size,
-            // putBytes already reports only on whole percents, so this does not
-            // rewrite the list on every buffer.
-            onProgress = { done -> update { it.copy(sentBytes = done) } }
-        ) {
-            // The kept bytes, which are the ones the declaration was measured from.
-            // The server presigned for that exact length, so reading the original
-            // again here would send a different number of them and be refused.
-            file.inputStream()
-        }
-        if (put is ApiResult.Failure) {
-            stop(put.message, put.offline)
-            return
-        }
-
-        // Both have to be in storage before completing: the server answers 409 for
-        // a declared thumbnail that never arrived.
-        val thumbTarget = created.thumbnailUpload
-        val thumb = row.thumbPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() }
-        if (thumbTarget != null && thumb != null) {
-            val sent = MediaApi.putBytes(thumbTarget, thumb.length()) { thumb.inputStream() }
-            if (sent is ApiResult.Failure) {
-                stop(sent.message, sent.offline)
-                return
-            }
-        }
-
-        when (val done = MediaApi.complete(token, created.mediaId)) {
-            is ApiResult.Failure -> {
-                stop(done.message, done.offline)
-                return
-            }
-            is ApiResult.Success -> Unit
-        }
-
-        // The server has the bytes, so the message is handed to the outbox and this
-        // stops being an upload. From here it is a message like any other: it goes
-        // when the network allows, and it survives the app being killed because the
-        // store is holding it rather than this list.
-        if (row.kind == "voice") {
-            // We measured this one; keep the measurement rather than depending on
-            // the server echoing it back. Filed under the client id, which is what
-            // the message will carry until the server answers.
-            VoiceWaveforms.remember(clientId, row.waveform.toBars())
-        }
-        Outbox.send(
-            context = context,
-            conversationId = row.conversationId,
-            clientId = clientId,
-            senderUid = SessionStore(context).load()?.uid.orEmpty(),
-            text = "",
-            replyToId = row.replyToId.takeIf { it.isNotBlank() },
-            mediaId = created.mediaId
-        )
-        dao.dropUpload(clientId)
-        // The kept copy has done its job; the bytes are on the server now.
-        runCatching { file.delete() }
-        runCatching { thumb?.delete() }
-        Sounds.sent(context)
-        ChatRepository.invalidate()
-        // The placeholder stays until the send lands, so the thread never shows a
-        // bubble with nothing in it. The outbox retires it through [handedOver].
-        update { it.copy(sentBytes = row.size, waiting = false) }
     }
 
     /**

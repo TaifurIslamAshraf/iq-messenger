@@ -68,13 +68,14 @@ data class ReelPage(
 object ReelsApi {
 
     /**
-     * A page, smaller than the server's default of 30.
+     * Five a page, against the server's default of 30.
      *
-     * The strip shows five or six at a time and the viewer is swiped one by one,
-     * so thirty is mostly reels nobody reaches - and every one of them is a
-     * thumbnail somebody's phone downloads.
+     * The strip shows about five at a time and the viewer is swiped one by one,
+     * so a big page is mostly reels nobody reaches - and every one of them is a
+     * thumbnail somebody's phone downloads. Both ask for the next five as they
+     * near the end of what they have.
      */
-    const val PAGE = 20
+    const val PAGE = 5
 
     suspend fun feed(
         token: String,

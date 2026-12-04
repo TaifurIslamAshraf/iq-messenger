@@ -124,6 +124,25 @@ object ProfileApi {
      *
      * A refusal inside the window is a 409 carrying [NameCooldown].
      */
+    /**
+     * Asks for the account to be deleted, 15 days from now - see [ScheduledDeletion].
+     *
+     * `POST /v1/me/deletion` with the password typed again. On success every
+     * session of the account, this one included, stops working at once.
+     */
+    suspend fun requestDeletion(token: String, password: String): ApiResult<ScheduledDeletion> =
+        ApiClient.post(
+            "/v1/me/deletion",
+            JSONObject().put("password", password),
+            token,
+            MessengerConfig.BASE_URL
+        ).mapTo { json ->
+            ScheduledDeletion(
+                deleteAt = json.optLong("delete_at"),
+                graceDays = json.optInt("grace_days", 15)
+            )
+        }
+
     suspend fun rename(token: String, fullname: String): ApiResult<ProfileFields> =
         ApiClient.put(
             "/v1/me/name",
@@ -197,3 +216,10 @@ object ProfileApi {
             MessengerConfig.BASE_URL
         ).mapTo(ProfileFields::from)
 }
+
+/** When a deleted account goes for good, unless its owner logs in again first. */
+data class ScheduledDeletion(
+    /** Epoch ms. */
+    val deleteAt: Long,
+    val graceDays: Int
+)

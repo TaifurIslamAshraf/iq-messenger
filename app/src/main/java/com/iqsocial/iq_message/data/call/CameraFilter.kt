@@ -427,12 +427,12 @@ class CameraFilter : VideoProcessor {
          * properly and costs far more than a video call can afford at thirty
          * frames a second.
          *
-         * **Brightness** lifts towards white rather than adding a flat amount:
-         * `c + k(1 - c)` leaves white alone and moves the shadows most, where a
-         * plain `c + k` would wash the highlights out to nothing. At the top of
-         * the slider it closes just under half the distance to white, which is as
-         * far as a face can be lifted before the noise in the shadows comes up
-         * with it.
+         * **Brightness** lifts the mid-tones and holds the black point, then adds
+         * a little contrast back: `c + m*c*(1 - c)` is zero at black and white and
+         * largest in the middle. A flat push towards white, and after it a gamma
+         * curve, both lifted the near-blacks, and a dark jacket or dark hair went
+         * grey - a picture that looked washed out rather than lit. Set by the
+         * room's light (CameraLook.autoLift).
          */
         val FRAGMENT = """
             varying vec2 vCoords;
@@ -471,7 +471,23 @@ class CameraFilter : VideoProcessor {
                     colour = mix(centre, sum / weight, uSmooth);
                 }
 
-                colour = colour + uBrightness * 0.45 * (1.0 - colour);
+                if (uBrightness > 0.01) {
+                    // Mid-tones up, black point held. c + m*c*(1-c) is zero at
+                    // black and at white and largest in the middle, so a face lifts
+                    // while a black jacket and dark hair stay black. The gamma
+                    // curve this replaced lifted the near-blacks hardest of all -
+                    // 0.05 became 0.13 - which is what turned them grey and hazy.
+                    float k = min(uBrightness / 0.5, 1.0);
+                    colour = colour + (uBrightness * 1.08) * colour * (1.0 - colour);
+                    // A little contrast back, about +9% at full lift, around the
+                    // middle grey: deeper blacks and livelier skin, the darkest
+                    // shades going to true black rather than sitting just above it.
+                    colour = (colour - 0.5) * (1.0 + 0.09 * k) + 0.5;
+                    // A touch warmer as it lifts: lifted skin under a dim bulb
+                    // reads grey-green otherwise.
+                    colour.r *= 1.0 + uBrightness * 0.04;
+                    colour.b *= 1.0 - uBrightness * 0.04;
+                }
                 gl_FragColor = vec4(clamp(colour, 0.0, 1.0), 1.0);
             }
         """.trimIndent()

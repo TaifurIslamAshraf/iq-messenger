@@ -50,7 +50,15 @@ class VoiceRecorder(private val context: Context) {
 
     fun start(): Boolean {
         if (recorder != null) return false
-        val file = File(context.cacheDir, "voice_${System.currentTimeMillis()}.m4a")
+        // Opus where the phone can record it (Android 10 and later), as WhatsApp
+        // does: about 180 KB a minute against the 470 KB AAC at 64 kbps came to,
+        // and clearer speech at that size. Older phones cannot record Opus, so they
+        // record AAC - at a voice note's rate, not a song's.
+        val opus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        val file = File(
+            context.cacheDir,
+            "voice_${System.currentTimeMillis()}" + if (opus) ".ogg" else ".m4a"
+        )
         val r = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             MediaRecorder(context)
         } else {
@@ -59,10 +67,20 @@ class VoiceRecorder(private val context: Context) {
         }
         return runCatching {
             r.setAudioSource(MediaRecorder.AudioSource.MIC)
-            r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            r.setAudioEncodingBitRate(64_000)
-            r.setAudioSamplingRate(44_100)
+            if (opus) {
+                r.setOutputFormat(MediaRecorder.OutputFormat.OGG)
+                r.setAudioEncoder(MediaRecorder.AudioEncoder.OPUS)
+                r.setAudioEncodingBitRate(OPUS_BITRATE)
+                r.setAudioSamplingRate(48_000)
+            } else {
+                r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                r.setAudioEncodingBitRate(AAC_BITRATE)
+                r.setAudioSamplingRate(24_000)
+            }
+            // One microphone, one voice: a second channel is twice the bytes of
+            // the same sound.
+            r.setAudioChannels(1)
             r.setOutputFile(file.absolutePath)
             r.prepare()
             r.start()
@@ -161,6 +179,12 @@ class VoiceRecorder(private val context: Context) {
 
         /** A ceiling so a long recording cannot grow without bound. */
         private const val MAX_SAMPLES = 2_000
+
+        /** Opus for speech, as WhatsApp sends it. */
+        private const val OPUS_BITRATE = 24_000
+
+        /** AAC on phones that cannot record Opus. */
+        private const val AAC_BITRATE = 32_000
 
         /** The range `MediaRecorder.maxAmplitude` reports. */
         private const val MAX_AMPLITUDE = 32767

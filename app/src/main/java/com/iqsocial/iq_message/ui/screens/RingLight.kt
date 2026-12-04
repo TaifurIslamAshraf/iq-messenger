@@ -1,5 +1,6 @@
 package com.iqsocial.iq_message.ui.screens
 
+import com.iqsocial.iq_message.data.call.CameraLook
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -104,6 +105,68 @@ fun rememberDarkSurroundings(active: Boolean): Boolean {
     }
     return dark
 }
+
+/**
+ * Brightens the camera's picture by however dark the room is, for as long as
+ * [active] - see [CameraLook.autoLift].
+ *
+ * By the light sensor's reading, smoothed, on a log scale: light is perceived that
+ * way, and a room going from 100 to 50 lux looks about as much darker as one
+ * going from 20 to 10. Nothing at [BRIGHT_LUX] and above; the most at [DIM_LUX]
+ * and below. The ring light raises the reading itself, so with it on, this backs
+ * off by itself rather than lifting a face that is already lit.
+ *
+ * A phone with no light sensor gets nothing: guessing would brighten every call
+ * in daylight too.
+ */
+@Composable
+fun AutoLowLightLift(active: Boolean) {
+    val context = LocalContext.current
+    DisposableEffect(active) {
+        if (!active) return@DisposableEffect onDispose { }
+        val sensors = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        val light = sensors?.getDefaultSensor(Sensor.TYPE_LIGHT)
+        if (sensors == null || light == null) return@DisposableEffect onDispose { }
+        var smoothed = -1f
+        val listener = object : SensorEventListener {
+            override fun onSensorChanged(event: SensorEvent) {
+                val lux = event.values.firstOrNull() ?: return
+                smoothed = if (smoothed < 0f) lux else smoothed + (lux - smoothed) * LUX_SMOOTHING
+                val lift = liftFor(smoothed)
+                if (kotlin.math.abs(lift - CameraLook.autoLift) > 0.02f) CameraLook.setAutoLift(lift)
+                // And the camera itself asked for more exposure, by the same measure.
+                livekit.org.webrtc.TunedCamera2Capturer.setLowLight(lift / MAX_LIFT)
+            }
+
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+        }
+        sensors.registerListener(listener, light, SensorManager.SENSOR_DELAY_NORMAL)
+        onDispose {
+            sensors.unregisterListener(listener)
+            CameraLook.setAutoLift(0f)
+            livekit.org.webrtc.TunedCamera2Capturer.setLowLight(0f)
+        }
+    }
+}
+
+private fun liftFor(lux: Float): Float {
+    if (lux >= BRIGHT_LUX) return 0f
+    if (lux <= DIM_LUX) return MAX_LIFT
+    val span = kotlin.math.ln(BRIGHT_LUX) - kotlin.math.ln(DIM_LUX)
+    return MAX_LIFT * ((kotlin.math.ln(BRIGHT_LUX) - kotlin.math.ln(lux)) / span)
+}
+
+/** At and above this, the camera needs no help. */
+private const val BRIGHT_LUX = 150f
+
+/** At and below this, the most help there is. */
+private const val DIM_LUX = 8f
+
+/** As far as the picture is lifted, which is where the old slider was usually left. */
+private const val MAX_LIFT = 0.42f
+
+/** How quickly the lift follows the sensor: slowly, so a passing hand is not a flicker. */
+private const val LUX_SMOOTHING = 0.15f
 
 /**
  * The light itself: white everywhere but an oval in the middle.
@@ -235,7 +298,7 @@ private fun Context.findActivity(): Activity? {
 }
 
 /** Slightly warm, the way a ring light is: pure white on a face reads cold and blue. */
-private val LIGHT_COLOUR = Color(0xFFFFF7EE)
+private val LIGHT_COLOUR = Color(0xFFFFF7EE).copy(alpha = 0.8f)
 
 /** How round the window's corners are, as a share of its shorter side. */
 private const val HOLE_ROUNDING = 0.16f

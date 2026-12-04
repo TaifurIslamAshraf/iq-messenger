@@ -285,7 +285,12 @@ object CallCenter {
         busy = false
         RingingNotification.hide(context)
         ringTimer?.cancel()
-        CallEngine.connect(context, session.connection, video = type == CallType.VIDEO)
+        CallEngine.connect(
+            context,
+            session.connection,
+            video = type == CallType.VIDEO,
+            group = session.call.isGroup
+        )
         // A voice call goes to the ear, so the screen gets out of the way.
         CallScreenLock.begin(context, video = type == CallType.VIDEO)
         CallService.start(context)

@@ -1,22 +1,23 @@
 package com.iqsocial.iq_message.ui.screens
 
-import android.media.MediaPlayer
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.Manifest
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -33,26 +34,49 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
 import com.iqsocial.iq_message.data.auth.SessionStore
+import com.iqsocial.iq_message.data.media.GallerySaver
 import com.iqsocial.iq_message.data.media.MediaCache
 import com.iqsocial.iq_message.data.media.MediaFiles
+import com.iqsocial.iq_message.data.reels.ReelCache
 import com.iqsocial.iq_message.ui.icons.IqIcons
 import com.iqsocial.iq_message.ui.theme.IqTheme
-import java.io.File
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 /**
  * A photo or a video, filling the screen.
@@ -72,9 +96,74 @@ fun MediaViewer(
     video: Boolean,
     /** What the bubble is already showing, so the screen is never empty first. */
     placeholder: ImageBitmap?,
-    aspect: Float,
+    /**
+     * False hides Save. Off for what the peer sent when they have turned screenshots
+     * off: a button that copies their photo out would undo what that setting asks.
+     */
+    canSave: Boolean = true,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
+    var saving by remember(messageId) { mutableStateOf(false) }
+
+    fun startSave() {
+        if (saving) return
+        val token = SessionStore(context).token
+        if (token.isNullOrBlank()) {
+            Toast.makeText(context, "Could not save", Toast.LENGTH_SHORT).show()
+            return
+        }
+        saving = true
+        Toast.makeText(
+            context,
+            if (video) "Downloading video…" else "Saving photo…",
+            Toast.LENGTH_SHORT
+        ).show()
+        // Not the viewer's own scope: closing the photo straight after tapping Save
+        // should not cancel the save.
+        val app = context.applicationContext
+        GallerySaver.scope.launch {
+            val ok = GallerySaver.save(app, token, messageId, video)
+            saving = false
+            Toast.makeText(
+                app,
+                when {
+                    !ok -> if (video) "Could not download video" else "Could not save photo"
+                    video -> "Video saved to gallery"
+                    else -> "Photo saved to gallery"
+                },
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    // Android 7-9 only; newer phones save through MediaStore without asking.
+    val askStorage = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            startSave()
+        } else {
+            Toast.makeText(
+                context,
+                "Storage permission is needed to save",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    fun onSave() {
+        val permission = Manifest.permission.WRITE_EXTERNAL_STORAGE
+        if (GallerySaver.needsPermission &&
+            ContextCompat.checkSelfPermission(context, permission) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            askStorage.launch(permission)
+        } else {
+            startSave()
+        }
+    }
+
     Dialog(
         onDismissRequest = onDismiss,
         // The dialog's own width would leave the picture in a box in the middle of a
@@ -88,31 +177,65 @@ fun MediaViewer(
             contentAlignment = Alignment.Center
         ) {
             if (video) {
-                VideoStage(messageId, aspect)
+                VideoStage(messageId, placeholder)
             } else {
                 PhotoStage(messageId, placeholder, onDismiss)
             }
 
-            // Last, so it stays above the picture however far that is zoomed.
-            Box(
+            // Last, so it stays above the picture however far that is zoomed. A soft
+            // fade behind it keeps the white buttons readable over a white photo.
+            Row(
                 Modifier
-                    .align(Alignment.TopStart)
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color.Black.copy(alpha = 0.55f), Color.Transparent)
+                        )
+                    )
                     .windowInsetsPadding(WindowInsets.statusBars)
-                    .padding(IqTheme.dimens.gapMd)
-                    .size(IqTheme.dimens.iconButton)
-                    .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.14f))
-                    .clickable(onClick = onDismiss),
-                contentAlignment = Alignment.Center
+                    .padding(IqTheme.dimens.gapMd),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    IqIcons.Close,
-                    "Close",
-                    Modifier.size(IqTheme.dimens.icon),
-                    tint = Color.White
-                )
+                ViewerButton(IqIcons.Close, "Close", onClick = onDismiss)
+                Spacer(Modifier.weight(1f))
+                if (canSave) {
+                    if (saving) {
+                        Box(
+                            Modifier.size(IqTheme.dimens.iconButton),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(
+                                Modifier.size(IqTheme.dimens.icon),
+                                color = Color.White,
+                                strokeWidth = 2.dp
+                            )
+                        }
+                    } else {
+                        ViewerButton(
+                            IqIcons.Download,
+                            if (video) "Download video" else "Save photo",
+                            onClick = { onSave() }
+                        )
+                    }
+                }
             }
         }
+    }
+}
+
+/** A round, translucent button over the picture. */
+@Composable
+private fun ViewerButton(icon: ImageVector, label: String, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .size(IqTheme.dimens.iconButton)
+            .clip(CircleShape)
+            .background(Color.White.copy(alpha = 0.14f))
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(icon, label, Modifier.size(IqTheme.dimens.icon), tint = Color.White)
     }
 }
 
@@ -216,149 +339,166 @@ private fun PhotoStage(
 }
 
 /**
- * The video, played from a file.
+ * The video, streamed through Media3's ExoPlayer, with its controls: play/pause, a
+ * seek bar and the time.
  *
- * Downloaded before it plays rather than streamed, and that is not a shortcut: the
- * media route answers a redirect to a signed link, and a player handed the original
- * URL would take the bearer token along to storage, which refuses it. [MediaFiles]
- * walks that redirect with the token dropped at the first hop.
+ * Streamed, so it starts as soon as the first seconds arrive rather than after the
+ * whole file. The token problem that used to force a full download first - the
+ * media route redirects to a signed link, and storage refuses a request that carries
+ * the bearer token across - is solved before the player sees anything:
+ * [MediaFiles.stream] takes the first hop itself and hands over the signed link.
  *
- * `MediaPlayer` on a `SurfaceView` rather than `VideoView`, because `VideoView`
- * insists on sizing itself to the video and cannot be told to fit a box; the aspect
- * ratio is known from the message, so the box is sized here and the surface fills
- * it.
+ * Read through [ReelCache], keyed by message rather than by link: the signed link is
+ * different every time it is asked for, and keyed by that the cache would never hit.
+ * A video watched once plays again from disk. A copy already on the phone from Save
+ * is played from the file instead.
+ *
+ * The signed link expires. If playback fails, the link is asked for once more and
+ * the video carries on from where it stopped; only a second failure is shown.
  */
+@OptIn(UnstableApi::class)
 @Composable
-private fun VideoStage(messageId: String, aspect: Float) {
+private fun VideoStage(messageId: String, placeholder: ImageBitmap?) {
     val context = LocalContext.current
     val token = remember { SessionStore(context).token }
-    var file by remember(messageId) { mutableStateOf<File?>(null) }
+    val scope = rememberCoroutineScope()
     var failed by remember(messageId) { mutableStateOf(false) }
-    var playing by remember(messageId) { mutableStateOf(true) }
-    var player by remember(messageId) { mutableStateOf<MediaPlayer?>(null) }
+    var loading by remember(messageId) { mutableStateOf(true) }
+    var firstFrame by remember(messageId) { mutableStateOf(false) }
+    var retried by remember(messageId) { mutableStateOf(false) }
 
-    LaunchedEffect(messageId, token) {
-        val auth = token
-        if (auth.isNullOrBlank()) {
-            failed = true
-            return@LaunchedEffect
-        }
-        val got = MediaFiles.cached(context.cacheDir, auth, messageId, "video_")
-        if (got == null) failed = true else file = got
-    }
-
-    DisposableEffect(messageId) {
-        onDispose {
-            // Released by hand. A MediaPlayer left behind holds a decoder, and
-            // there are only so many of those on a phone - the next video to be
-            // opened is the one that silently fails.
-            runCatching { player?.release() }
-            player = null
-        }
-    }
-
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .aspectRatio(aspect.coerceIn(0.4f, 2.5f)),
-        contentAlignment = Alignment.Center
-    ) {
-        val ready = file
-        if (ready != null) {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    SurfaceView(ctx).also { view ->
-                        view.holder.addCallback(object : SurfaceHolder.Callback {
-                            override fun surfaceCreated(holder: SurfaceHolder) {
-                                runCatching {
-                                    MediaPlayer().apply {
-                                        setDataSource(ready.absolutePath)
-                                        setDisplay(holder)
-                                        isLooping = true
-                                        prepare()
-                                        start()
-                                        player = this
-                                    }
-                                }
-                            }
-
-                            override fun surfaceChanged(
-                                holder: SurfaceHolder,
-                                format: Int,
-                                width: Int,
-                                height: Int
-                            ) = Unit
-
-                            override fun surfaceDestroyed(holder: SurfaceHolder) {
-                                runCatching { player?.release() }
-                                player = null
-                            }
-                        })
-                    }
-                }
+    val player = remember(messageId) {
+        ExoPlayer.Builder(context).build().apply {
+            // Takes audio focus, so a voice note or music elsewhere stops for it.
+            setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                    .build(),
+                true
             )
+            playWhenReady = true
+        }
+    }
 
-            // The whole picture is the play/pause target. A small button would be
-            // one more thing drawn over a video that is being watched.
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) {
-                        val p = player ?: return@clickable
-                        runCatching {
-                            if (p.isPlaying) {
-                                p.pause()
-                                playing = false
-                            } else {
-                                p.start()
-                                playing = true
-                            }
-                        }
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                if (!playing) {
-                    Box(
-                        Modifier
-                            .size(IqTheme.dimens.scaled(64))
-                            .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.45f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            IqIcons.PlayArrow,
-                            "Play",
-                            Modifier.size(IqTheme.dimens.iconXl),
-                            tint = Color.White
-                        )
-                    }
+    fun open(at: Long) {
+        scope.launch {
+            val local = MediaFiles.existing(context.cacheDir, messageId, "video_")
+            val source = if (local != null) {
+                DefaultMediaSourceFactory(DefaultDataSource.Factory(context))
+                    .createMediaSource(MediaItem.fromUri(Uri.fromFile(local)))
+            } else {
+                val stream = token?.let { MediaFiles.stream(it, messageId) }
+                if (stream == null) {
+                    failed = true
+                    return@launch
                 }
+                val http = DefaultHttpDataSource.Factory()
+                    .setAllowCrossProtocolRedirects(true)
+                    .setDefaultRequestProperties(stream.headers)
+                val cached = CacheDataSource.Factory()
+                    .setCache(ReelCache.of(context))
+                    .setUpstreamDataSourceFactory(DefaultDataSource.Factory(context, http))
+                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                DefaultMediaSourceFactory(cached).createMediaSource(
+                    MediaItem.Builder()
+                        .setUri(stream.url)
+                        .setCustomCacheKey("chat_video_$messageId")
+                        .build()
+                )
             }
-        } else {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                if (failed) {
-                    Text(
-                        "Could not play that video.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color.White.copy(alpha = 0.8f)
-                    )
+            player.setMediaSource(source, at)
+            player.prepare()
+        }
+    }
+
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onPlaybackStateChanged(state: Int) {
+                loading = state == Player.STATE_BUFFERING
+            }
+
+            override fun onRenderedFirstFrame() {
+                firstFrame = true
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                if (!retried) {
+                    retried = true
+                    loading = true
+                    open(player.currentPosition)
                 } else {
-                    CircularProgressIndicator(color = Color.White.copy(alpha = 0.8f))
-                    Spacer(Modifier.height(IqTheme.dimens.gapMd))
-                    Text(
-                        "Loading video",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color.White.copy(alpha = 0.6f)
-                    )
+                    failed = true
+                    loading = false
                 }
             }
+        }
+        player.addListener(listener)
+        open(0L)
+        onDispose {
+            player.removeListener(listener)
+            // Released by hand: a player left behind holds a decoder, and the next
+            // video opened is the one that silently fails.
+            player.release()
+        }
+    }
+
+    // Paused when the app goes to the background, not left playing behind it.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, player) {
+        val watch = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) player.pause()
+        }
+        lifecycle.addObserver(watch)
+        onDispose { lifecycle.removeObserver(watch) }
+    }
+
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                PlayerView(ctx).apply {
+                    this.player = player
+                    useController = true
+                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
+                    setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                    setShowNextButton(false)
+                    setShowPreviousButton(false)
+                    setShowSubtitleButton(false)
+                    controllerShowTimeoutMs = CONTROLS_HIDE_MS
+                    keepScreenOn = true
+                }
+            },
+            onRelease = { it.player = null }
+        )
+
+        // The bubble's thumbnail until the first frame. Over the player, not under
+        // it: the player's surface is a hole through the window, and anything drawn
+        // beneath it is cut out along with the rest.
+        if (!firstFrame && !failed && placeholder != null) {
+            Image(
+                bitmap = placeholder,
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        if (failed) {
+            Text(
+                "Could not play that video.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = Color.White.copy(alpha = 0.8f)
+            )
+        } else if (loading || !firstFrame) {
+            CircularProgressIndicator(color = Color.White.copy(alpha = 0.8f))
         }
     }
 }
+
+/** How long the seek bar stays up after a tap. */
+private const val CONTROLS_HIDE_MS = 2500
 
 /** Far enough in to read small print in a photographed document. */
 private const val MAX_ZOOM = 5f

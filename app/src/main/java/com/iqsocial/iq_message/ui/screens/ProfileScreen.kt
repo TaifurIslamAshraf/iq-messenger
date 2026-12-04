@@ -104,6 +104,8 @@ private const val PRIVACY_ROW_SHOWN = false
 fun ProfileScreen(
     onBack: () -> Unit,
     onLogOut: () -> Unit,
+    /** The account deletion screen. */
+    onDeleteAccount: () -> Unit = {},
     /**
      * The three settings that change something, each its own screen.
      *
@@ -583,6 +585,15 @@ fun ProfileScreen(
                         iconTint = CrimsonTint,
                         title = "Help & Support",
                         subtitle = "Get assistance"
+                    ) { Icon(IqIcons.ChevronRight, null, Modifier.size(d.icon), tint = InkFaint) }
+
+                    SettingDivider()
+                    SettingRow(
+                        icon = IqIcons.Trash,
+                        iconTint = CrimsonTint,
+                        title = "Delete account",
+                        subtitle = "Deleted 15 days after you ask",
+                        onClick = onDeleteAccount
                     ) { Icon(IqIcons.ChevronRight, null, Modifier.size(d.icon), tint = InkFaint) }
                 }
 
