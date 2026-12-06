@@ -87,12 +87,25 @@ object UploadQueue {
          * is built from derived state, and a clock read in there would make the
          * result different every time it was evaluated.
          */
-        val startedAt: Long = System.currentTimeMillis()
+        val startedAt: Long = System.currentTimeMillis(),
+        /**
+         * A video being brought down to the standard size, before any of it is sent.
+         *
+         * That can take a minute for a long video. Without its own state the ring
+         * would sit at nothing for all of it, which looks like an upload that has
+         * stuck.
+         */
+        val compressing: Boolean = false,
+        /** How far the compression is, 0..1. */
+        val compressed: Float = 0f
     ) {
-        /** 0..1, or 0 until the size is known. */
+        /** 0..1: the compression while it runs, then the upload, which starts again at 0. */
         val progress: Float
-            get() = if (totalBytes <= 0L) 0f
-            else (sentBytes.toFloat() / totalBytes).coerceIn(0f, 1f)
+            get() = when {
+                compressing -> compressed.coerceIn(0f, 1f)
+                totalBytes <= 0L -> 0f
+                else -> (sentBytes.toFloat() / totalBytes).coerceIn(0f, 1f)
+            }
     }
 
     /** Survives any one screen, so uploads are not tied to what is on top. */
@@ -628,9 +641,18 @@ object UploadQueue {
         return runCatching {
             val payload = File(dir, "$clientId.bin")
             val bytes = prepared.payload
-            if (bytes != null) payload.writeBytes(bytes)
-            else MediaPreparer.open(context, prepared.uri)!!.use { input ->
-                payload.outputStream().use(input::copyTo)
+            val made = prepared.payloadFile
+            when {
+                bytes != null -> payload.writeBytes(bytes)
+                // A compressed video is already a file of ours, so it is moved, not
+                // copied. Copying would need its size again in free space.
+                made != null -> if (!made.renameTo(payload)) {
+                    made.inputStream().use { input -> payload.outputStream().use(input::copyTo) }
+                    made.delete()
+                }
+                else -> MediaPreparer.open(context, prepared.uri)!!.use { input ->
+                    payload.outputStream().use(input::copyTo)
+                }
             }
 
             val thumb = prepared.thumbnail?.let {
@@ -643,6 +665,10 @@ object UploadQueue {
                 body = prepared.body.toString(),
                 size = prepared.size
             )
+        }.onFailure {
+            // A compressed video that could not be kept is not used again: the next
+            // try compresses afresh.
+            prepared.payloadFile?.delete()
         }.getOrNull()
     }
 

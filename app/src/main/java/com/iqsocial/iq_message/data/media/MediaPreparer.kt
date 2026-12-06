@@ -23,10 +23,16 @@ import java.io.InputStream
  */
 object MediaPreparer {
 
-    /** The spec's five kinds, with the limits it enforces. */
+    /**
+     * The spec's five kinds, with the limits it enforces.
+     *
+     * Video's limit applies to the video as it was picked. Most go up compressed
+     * and far smaller (see [VideoCompressor]), but one already at the standard
+     * size, or one the phone cannot re-encode, goes as it is.
+     */
     enum class Kind(val value: String, val maxBytes: Long) {
         IMAGE("image", 20L * 1024 * 1024),
-        VIDEO("video", 100L * 1024 * 1024),
+        VIDEO("video", 300L * 1024 * 1024),
         VOICE("voice", 16L * 1024 * 1024),
         AUDIO("audio", 100L * 1024 * 1024),
         DOCUMENT("document", 100L * 1024 * 1024)
@@ -54,7 +60,13 @@ object MediaPreparer {
          * other kind does and what a full-quality photo does too - re-encoding a
          * file that is already going up whole would cost quality for nothing.
          */
-        val payload: ByteArray? = null
+        val payload: ByteArray? = null,
+        /**
+         * The same for a compressed video: a file, because a video does not fit in
+         * memory the way a shrunk photo does. The caller takes it over and moves it
+         * where the upload will read it from.
+         */
+        val payloadFile: java.io.File? = null
     )
 
     /** Everything the image variant will accept; anything else is a document. */
@@ -101,10 +113,24 @@ object MediaPreparer {
         else "That ${kind.value} is over the ${kind.maxBytes / (1024 * 1024)} MB limit"
 
     /**
+     * The same check, on a file just picked, before anything is done with it.
+     *
+     * The queue's first step is copying the file, and a 1 GB video would be
+     * copied in full only to be refused once [prepare] measured it. Null when it
+     * fits, and also when its size cannot be read here; [prepare] checks again.
+     */
+    suspend fun refusal(context: Context, uri: Uri): String? = withContext(Dispatchers.IO) {
+        val mime = context.contentResolver.getType(uri).orEmpty().ifBlank { byExtension(uri) }
+        val size = runCatching {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize }
+        }.getOrNull()?.takeIf { it > 0 } ?: queryColumnSize(context, uri)
+        size?.let { overLimit(kindFor(mime), it) }
+    }
+
+    /**
      * Reads [uri] and builds its declaration, or returns a message explaining why
      * it cannot be sent.
-     */
-    /**
+     *
      * [hd] sends the picture as it was taken. Off, a photo bigger than
      * [PhotoQuality.MAX_EDGE] on its longest side is shrunk to fit inside it first.
      *
@@ -115,7 +141,8 @@ object MediaPreparer {
     suspend fun prepare(
         context: Context,
         uri: Uri,
-        hd: Boolean = true
+        hd: Boolean = true,
+        onCompress: (Float) -> Unit = {}
     ): Result<Prepared> =
         withContext(Dispatchers.IO) {
             val resolver = context.contentResolver
@@ -146,6 +173,7 @@ object MediaPreparer {
                 .put("size", size)
 
             var shrunk: ByteArray? = null
+            var compressed: java.io.File? = null
 
             when (kind) {
                 Kind.IMAGE -> {
@@ -177,9 +205,25 @@ object MediaPreparer {
                             IllegalStateException("Could not read that video")
                         )
                     }
-                    body.put("width", meta.width)
-                        .put("height", meta.height)
-                        .put("duration_ms", meta.durationMs)
+                    val smaller = if (VideoCompressor.needsCompressing(
+                            meta.width, meta.height, meta.durationMs, size
+                        )
+                    ) {
+                        compressVideo(context, uri, meta, size, onCompress)
+                    } else {
+                        null
+                    }
+                    // As with a shrunk photo, the declaration describes the bytes
+                    // that are sent, and those are the compressed ones.
+                    val sent = smaller?.meta ?: meta
+                    if (smaller != null) {
+                        compressed = smaller.file
+                        body.put("mime_type", COMPRESSED_MIME)
+                            .put("size", smaller.file.length())
+                    }
+                    body.put("width", sent.width)
+                        .put("height", sent.height)
+                        .put("duration_ms", sent.durationMs)
                 }
 
                 Kind.DOCUMENT -> body.put("file_name", displayName(context, uri))
@@ -204,14 +248,56 @@ object MediaPreparer {
                 Prepared(
                     uri = uri,
                     kind = kind,
-                    mimeType = if (shrunk != null) SHRUNK_MIME else mime,
-                    size = shrunk?.size?.toLong() ?: size,
+                    mimeType = when {
+                        shrunk != null -> SHRUNK_MIME
+                        compressed != null -> COMPRESSED_MIME
+                        else -> mime
+                    },
+                    size = shrunk?.size?.toLong() ?: compressed?.length() ?: size,
                     body = body,
                     thumbnail = thumbnail,
-                    payload = shrunk
+                    payload = shrunk,
+                    payloadFile = compressed
                 )
             )
         }
+
+    private class Compressed(val file: java.io.File, val meta: VideoMeta)
+
+    /**
+     * The video at the standard size, or null to send the original.
+     *
+     * Null when the phone could not re-encode it, and also when the result came
+     * out no smaller than what it replaced. That can happen with a short clip
+     * already near the standard, and sending it would spend quality for nothing.
+     *
+     * Written next to the source, under a name made from it, so a retry after a
+     * restart writes over the same file rather than leaving another one behind.
+     */
+    private suspend fun compressVideo(
+        context: Context,
+        uri: Uri,
+        meta: VideoMeta,
+        original: Long,
+        onProgress: (Float) -> Unit
+    ): Compressed? {
+        val dir = uri.path?.let { java.io.File(it).parentFile }
+            ?.takeIf { uri.scheme == "file" }
+            ?: java.io.File(context.cacheDir, "uploads")
+        val base = uri.lastPathSegment.orEmpty().substringBeforeLast('.').ifBlank { "video" }
+        val target = java.io.File(dir, "$base.small.mp4")
+
+        val done = VideoCompressor.compress(
+            context, uri, target, minOf(meta.width, meta.height), onProgress
+        )
+        if (!done) return null
+        val result = videoMeta(context, Uri.fromFile(target))
+        if (result == null || target.length() >= original) {
+            target.delete()
+            return null
+        }
+        return Compressed(target, result)
+    }
 
     /** Just enough to draw a placeholder bubble: what it is and what shape. */
     data class Shape(val kind: String, val aspect: Float)
@@ -421,6 +507,9 @@ private inline fun <T> withRetriever(block: (MediaMetadataRetriever) -> T): T? {
     private const val SHRUNK_QUALITY = 88
     private const val SHRUNK_MIME = "image/jpeg"
 
+    /** What [VideoCompressor] writes. */
+    private const val COMPRESSED_MIME = "video/mp4"
+
     /** Big enough to fill a bubble without being the original. */
     private const val THUMB_PX = 720
     private const val THUMB_QUALITY = 80
@@ -438,6 +527,13 @@ private inline fun <T> withRetriever(block: (MediaMetadataRetriever) -> T): T? {
 
     private data class VideoMeta(val width: Int, val height: Int, val durationMs: Long)
 
+    /**
+     * The video's size as it is shown, which is what the spec asks for.
+     *
+     * The retriever gives the size as encoded. A phone held upright records
+     * 1920x1080 with a note to turn it 90 degrees, so without the turn a portrait
+     * video was declared, and drawn, as a landscape one.
+     */
     private fun videoMeta(context: Context, uri: Uri): VideoMeta? = runCatching {
         withRetriever { r ->
             r.setDataSource(context, uri)
@@ -445,7 +541,12 @@ private inline fun <T> withRetriever(block: (MediaMetadataRetriever) -> T): T? {
             val w = key(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH).toInt()
             val h = key(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT).toInt()
             val d = key(MediaMetadataRetriever.METADATA_KEY_DURATION)
-            if (w <= 0 || h <= 0) null else VideoMeta(w, h, d)
+            val turned = key(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION) % 180 != 0L
+            when {
+                w <= 0 || h <= 0 -> null
+                turned -> VideoMeta(h, w, d)
+                else -> VideoMeta(w, h, d)
+            }
         }
     }.getOrNull()
 }
