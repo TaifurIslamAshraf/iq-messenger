@@ -168,6 +168,15 @@ public class TunedCamera2Capturer extends Camera2Capturer {
 
     private void tune(CameraSession session) throws Exception {
         if (!(session instanceof Camera2Session)) return;
+        // Not on Samsung. There the tuned request turned the picture dark half a
+        // second in - bright on WebRTC's request, then dark the moment this one
+        // replaced it - while the build before this capturer, on WebRTC's request
+        // alone, was fine on the same phone. WebRTC's request is left as it is;
+        // the Light slider still brightens, after the fact, in CameraFilter.
+        if ("samsung".equalsIgnoreCase(Build.MANUFACTURER)) {
+            Log.i(TAG, "Samsung: keeping WebRTC's own camera request");
+            return;
+        }
         final CameraDevice device = (CameraDevice) field(session, "cameraDevice");
         final CameraCaptureSession capture = (CameraCaptureSession) field(session, "captureSession");
         final Surface surface = (Surface) field(session, "surface");

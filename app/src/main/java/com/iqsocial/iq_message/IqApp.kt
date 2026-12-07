@@ -318,6 +318,20 @@ fun IqApp(
     }
 
     /**
+     * The new account's profile and settings, fetched the moment it signs in.
+     *
+     * The effect above runs once, when the app opens - on a fresh install that is
+     * the login screen, with no token, so it fetched nothing. Without this the
+     * profile tab and every "You" waited until the app was next restarted.
+     */
+    fun loadAccount() {
+        scope.launch {
+            MeRepository.load(session.token)
+            SettingsRepository.load(session.token)
+        }
+    }
+
+    /**
      * A ringing call takes the screen, wherever you were.
      *
      * Driven from [CallCenter] rather than from a navigation call, because a call can
@@ -909,13 +923,19 @@ fun IqApp(
 
             when (route) {
                 Route.Login -> LoginScreen(
-                    onLoggedIn = { nav.replaceAll(Route.Home) },
+                    onLoggedIn = {
+                        nav.replaceAll(Route.Home)
+                        loadAccount()
+                    },
                     onSignUp = { nav.push(Route.Signup) },
                     onForgotPassword = { nav.push(Route.ForgotPassword) }
                 )
 
                 Route.Signup -> SignupScreen(
-                    onRegistered = { nav.replaceAll(Route.Home) },
+                    onRegistered = {
+                        nav.replaceAll(Route.Home)
+                        loadAccount()
+                    },
                     onLogin = { nav.pop() },
                     onBack = { nav.pop() }
                 )

@@ -125,12 +125,6 @@ fun IncomingCallScreen(
             ) {
                 BrandLockup(color = Color.White.copy(alpha = 0.9f), markSize = d.scaled(20))
                 Spacer(Modifier.weight(1f))
-                CircleIconButton(
-                    icon = IqIcons.MoreVert,
-                    contentDescription = "More options",
-                    onClick = {},
-                    tint = Color.White
-                )
             }
 
             Spacer(Modifier.weight(0.9f))

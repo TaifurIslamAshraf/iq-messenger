@@ -100,6 +100,12 @@ import com.iqsocial.iq_message.ui.theme.SystemBarIcons
 /** See where it is read: the way into the account-wide privacy screen. */
 private const val PRIVACY_ROW_SHOWN = false
 
+/** "Data & Storage". Off: it opened nothing and showed a made-up figure. */
+private const val STORAGE_ROW_SHOWN = false
+
+/** "Help & Support". Off: it opened nothing. */
+private const val HELP_ROW_SHOWN = false
+
 @Composable
 fun ProfileScreen(
     onBack: () -> Unit,
@@ -289,14 +295,6 @@ fun ProfileScreen(
                         color = Ink,
                         maxLines = 1,
                         modifier = Modifier.weight(1f)
-                    )
-                    CircleIconButton(
-                        icon = IqIcons.Search,
-                        contentDescription = "Search settings",
-                        onClick = {},
-                        size = d.iconButtonLg,
-                        background = Paper,
-                        borderColor = Hairline
                     )
                 }
 
@@ -567,25 +565,31 @@ fun ProfileScreen(
                         )
                     }
 
-                    SettingDivider()
-                    SettingRow(
-                        icon = IqIcons.Storage,
-                        iconTint = CrimsonTint,
-                        title = "Data & Storage",
-                        subtitle = "3.2 GB used"
-                    ) {
-                        StorageRing(progress = 0.32f)
-                        Spacer(Modifier.width(d.gapSm))
-                        Icon(IqIcons.ChevronRight, null, Modifier.size(d.icon), tint = InkFaint)
+                    // Hidden until they lead somewhere: neither opened anything, and
+                    // the storage figure was a made-up 3.2 GB, not this phone's.
+                    if (STORAGE_ROW_SHOWN) {
+                        SettingDivider()
+                        SettingRow(
+                            icon = IqIcons.Storage,
+                            iconTint = CrimsonTint,
+                            title = "Data & Storage",
+                            subtitle = "3.2 GB used"
+                        ) {
+                            StorageRing(progress = 0.32f)
+                            Spacer(Modifier.width(d.gapSm))
+                            Icon(IqIcons.ChevronRight, null, Modifier.size(d.icon), tint = InkFaint)
+                        }
                     }
 
-                    SettingDivider()
-                    SettingRow(
-                        icon = IqIcons.HelpCircle,
-                        iconTint = CrimsonTint,
-                        title = "Help & Support",
-                        subtitle = "Get assistance"
-                    ) { Icon(IqIcons.ChevronRight, null, Modifier.size(d.icon), tint = InkFaint) }
+                    if (HELP_ROW_SHOWN) {
+                        SettingDivider()
+                        SettingRow(
+                            icon = IqIcons.HelpCircle,
+                            iconTint = CrimsonTint,
+                            title = "Help & Support",
+                            subtitle = "Get assistance"
+                        ) { Icon(IqIcons.ChevronRight, null, Modifier.size(d.icon), tint = InkFaint) }
+                    }
 
                     SettingDivider()
                     SettingRow(
@@ -664,13 +668,6 @@ fun ProfileScreen(
                     icon = IqIcons.QrCode,
                     contentDescription = "Your QR code",
                     onClick = onQrCode,
-                    background = Color.White.copy(alpha = 0.22f),
-                    tint = Color.White
-                )
-                CircleIconButton(
-                    icon = IqIcons.MoreVert,
-                    contentDescription = "More options",
-                    onClick = {},
                     background = Color.White.copy(alpha = 0.22f),
                     tint = Color.White
                 )

@@ -10,12 +10,10 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -49,9 +47,11 @@ import com.iqsocial.iq_message.ui.theme.IqTheme
 @Composable
 internal fun MessagesHeader(
     archived: Boolean,
-    onSearch: () -> Unit,
+    /** Null hides the button: the floating chat window has no search to open. */
+    onSearch: (() -> Unit)?,
     modifier: Modifier = Modifier,
-    onCamera: () -> Unit = {},
+    /** Null hides the button, as it is everywhere for now. */
+    onCamera: (() -> Unit)? = null,
     menu: @Composable () -> Unit
 ) {
     val d = IqTheme.dimens
@@ -61,18 +61,10 @@ internal fun MessagesHeader(
             .padding(start = d.gutter, end = d.gapXs),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(
-            Modifier
-                .size(d.iconButton)
-                .background(CanvasGrey, CircleShape)
-                .border(1.dp, Hairline.copy(alpha = 0.7f), CircleShape),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(IqIcons.PersonOutline, "Your profile", Modifier.size(d.icon), tint = Ink)
-        }
-        Spacer(Modifier.width(d.gapMd))
+        // There was a profile icon here, in front of the title. It was drawn and
+        // never answered a tap - the profile is its own tab - so it is gone.
         Text(
-            if (archived) "Archived" else "Messages",
+            if (archived) "Archived" else "IQ Message",
             style = if (d.isCompact) MaterialTheme.typography.headlineMedium
                 else MaterialTheme.typography.headlineLarge.let {
                     it.copy(fontSize = it.fontSize * 0.94f, lineHeight = it.lineHeight * 0.94f)
@@ -82,8 +74,8 @@ internal fun MessagesHeader(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
         )
-        MessagesHeaderAction(IqIcons.Search, "Search", onSearch)
-        MessagesHeaderAction(IqIcons.CameraOutline, "Camera", onCamera)
+        onSearch?.let { MessagesHeaderAction(IqIcons.Search, "Search", it) }
+        onCamera?.let { MessagesHeaderAction(IqIcons.CameraOutline, "Camera", it) }
         menu()
     }
 }

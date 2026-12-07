@@ -126,19 +126,22 @@ fun AttachmentSheet(
                     )
                 }
 
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = d.gapSm),
-                    horizontalArrangement = Arrangement.SpaceEvenly
-                ) {
-                    QuickAction(IqIcons.DocumentOutline, "Document", Modifier.weight(1f))
-                    QuickAction(IqIcons.CameraOutline, "Camera", Modifier.weight(1f))
-                    QuickAction(IqIcons.LocationPin, "Location", Modifier.weight(1f))
-                    QuickAction(IqIcons.Waveform, "Audio", Modifier.weight(1f))
-                }
+                // Hidden until each of these does something; none of them did.
+                if (QUICK_ACTIONS_SHOWN) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = d.gapSm),
+                        horizontalArrangement = Arrangement.SpaceEvenly
+                    ) {
+                        QuickAction(IqIcons.DocumentOutline, "Document", Modifier.weight(1f))
+                        QuickAction(IqIcons.CameraOutline, "Camera", Modifier.weight(1f))
+                        QuickAction(IqIcons.LocationPin, "Location", Modifier.weight(1f))
+                        QuickAction(IqIcons.Waveform, "Audio", Modifier.weight(1f))
+                    }
 
-                Spacer(Modifier.height(d.gapMd))
+                    Spacer(Modifier.height(d.gapMd))
+                }
                 HairlineDivider()
 
                 LazyVerticalGrid(
@@ -228,6 +231,9 @@ fun AttachmentSheet(
         }
     }
 }
+
+/** Document, Camera, Location, Audio over the gallery. Off: none is wired up yet. */
+private const val QUICK_ACTIONS_SHOWN = false
 
 @Composable
 private fun QuickAction(icon: ImageVector, label: String, modifier: Modifier = Modifier) {

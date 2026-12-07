@@ -58,10 +58,9 @@ object SettingsRepository {
         get() = settings?.notifyOnScreenshot ?: true
 
     suspend fun load(token: String?) {
-        if (token.isNullOrBlank()) {
-            loaded = true
-            return
-        }
+        // Not marked loaded without a token, for the reason in MeRepository.load:
+        // a signed-out ask must not stand in for the signed-in fetch.
+        if (token.isNullOrBlank()) return
         when (val result = SettingsApi.get(token)) {
             is ApiResult.Success -> {
                 settings = result.data

@@ -191,12 +191,6 @@ fun AudioCallScreen(
                         }
                     }
                 }
-                CircleIconButton(
-                    icon = IqIcons.MoreVert,
-                    contentDescription = "More options",
-                    onClick = {},
-                    tint = Color.White
-                )
             }
 
             Spacer(Modifier.weight(0.5f))
@@ -243,7 +237,8 @@ fun AudioCallScreen(
             }
 
             Spacer(Modifier.height(d.gapXl))
-            SponsoredCard(Modifier.padding(horizontal = d.gutter))
+            // Hidden until it has an ad to show: its View button led nowhere.
+            if (SPONSORED_CARD_SHOWN) SponsoredCard(Modifier.padding(horizontal = d.gutter))
 
             Spacer(Modifier.weight(1f))
 
@@ -484,6 +479,9 @@ private fun ConnectionArc(modifier: Modifier = Modifier) {
         }
     }
 }
+
+/** The ad card under the caller. Off while there is no ad behind it. */
+private const val SPONSORED_CARD_SHOWN = false
 
 @Composable
 private fun SponsoredCard(modifier: Modifier = Modifier) {

@@ -95,8 +95,15 @@ object MediaApi {
         bytes: () -> InputStream?
     ): ApiResult<Unit> = withContext(Dispatchers.IO) {
         var conn: HttpURLConnection? = null
+        // Opened before the network is touched, so a file that cannot be read is
+        // told apart from a connection that went: only the second is worth waiting
+        // out and trying again.
+        val input = try {
+            bytes()
+        } catch (e: java.io.IOException) {
+            null
+        } ?: return@withContext ApiResult.Failure("Could not read the file")
         try {
-            val input = bytes() ?: return@withContext ApiResult.Failure("Could not read the file")
             conn = (URL(target.url).openConnection() as HttpURLConnection).apply {
                 requestMethod = target.method
                 doOutput = true
@@ -113,7 +120,13 @@ object MediaApi {
             if (code in 200..299) ApiResult.Success(Unit)
             else ApiResult.Failure("Upload failed ($code)")
         } catch (e: java.io.IOException) {
-            ApiResult.Failure(e.message ?: "Upload failed")
+            // The connection broke: the signal went mid-upload, a timeout, a reset.
+            // Marked offline, so the queue waits for the network and sends it again
+            // by itself. Without the mark, losing the internet halfway through a
+            // voice note or a file counted as a refusal, and it sat in red waiting
+            // for a retry tap that the network coming back never made.
+            runCatching { input.close() }
+            ApiResult.Failure(e.message ?: "Upload failed", offline = true)
         } finally {
             conn?.disconnect()
         }

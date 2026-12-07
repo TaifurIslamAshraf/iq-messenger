@@ -48,6 +48,56 @@ class VoiceRecorder(private val context: Context) {
 
     val isRecording: Boolean get() = recorder != null
 
+    /** True while a recording is held between [pause] and [resume]. */
+    @Volatile
+    var isPaused: Boolean = false
+        private set
+
+    /** When the current pause began, and how long all the earlier ones lasted. */
+    private var pausedAt = 0L
+    private var pausedTotal = 0L
+
+    /** How long has actually been recorded: the clock, less the time spent paused. */
+    fun elapsedMs(): Long {
+        if (recorder == null) return 0L
+        val now = if (isPaused) pausedAt else System.currentTimeMillis()
+        return (now - startedAt - pausedTotal).coerceAtLeast(0L)
+    }
+
+    /**
+     * The last [count] loudness readings, oldest first, for the live waveform.
+     *
+     * The same samples the sent waveform is built from, so what is drawn while
+     * recording is what was heard.
+     */
+    fun recent(count: Int): List<Int> = synchronized(amplitudes) {
+        amplitudes.takeLast(count)
+    }
+
+    /** Holds the recording. False if there is none, or the phone refused. */
+    fun pause(): Boolean {
+        val r = recorder ?: return false
+        if (isPaused) return true
+        return runCatching {
+            r.pause()
+            pausedAt = System.currentTimeMillis()
+            isPaused = true
+            true
+        }.getOrDefault(false)
+    }
+
+    /** Carries on recording into the same file after [pause]. */
+    fun resume(): Boolean {
+        val r = recorder ?: return false
+        if (!isPaused) return true
+        return runCatching {
+            r.resume()
+            pausedTotal += System.currentTimeMillis() - pausedAt
+            isPaused = false
+            true
+        }.getOrDefault(false)
+    }
+
     fun start(): Boolean {
         if (recorder != null) return false
         // Opus where the phone can record it (Android 10 and later), as WhatsApp
@@ -87,6 +137,8 @@ class VoiceRecorder(private val context: Context) {
             recorder = r
             output = file
             startedAt = System.currentTimeMillis()
+            pausedTotal = 0L
+            isPaused = false
             amplitudes.clear()
             sampling = scope.launch {
                 // The first reading is the peak since the recorder was created
@@ -95,6 +147,8 @@ class VoiceRecorder(private val context: Context) {
                 runCatching { r.maxAmplitude }
                 while (isActive) {
                     delay(SAMPLE_MS)
+                    // Nothing is being recorded while paused, so nothing is drawn.
+                    if (isPaused) continue
                     val level = runCatching { r.maxAmplitude }.getOrDefault(0)
                     synchronized(amplitudes) {
                         if (amplitudes.size < MAX_SAMPLES) {
@@ -116,6 +170,7 @@ class VoiceRecorder(private val context: Context) {
     /** Stops and returns the file, or null if it was too short to be a message. */
     fun stop(): Recording? {
         val r = recorder ?: return null
+        val duration = elapsedMs()
         val file = output
         recorder = null
         output = null
@@ -127,8 +182,8 @@ class VoiceRecorder(private val context: Context) {
             true
         }.getOrDefault(false)
         runCatching { r.release() }
+        isPaused = false
 
-        val duration = System.currentTimeMillis() - startedAt
         if (!stopped || file == null || !file.exists() || duration < MIN_MS) {
             file?.delete()
             return null
@@ -150,10 +205,11 @@ class VoiceRecorder(private val context: Context) {
         return Recording(file, duration, bars)
     }
 
-    /** Throws the recording away — used when the gesture is cancelled. */
+    /** Throws the recording away: the bin was tapped, or the chat was left. */
     fun cancel() {
         val r = recorder ?: return
         recorder = null
+        isPaused = false
         sampling?.cancel()
         sampling = null
         runCatching { r.stop() }

@@ -69,10 +69,11 @@ object MeRepository {
         // The copy on this phone first, so the screen has a name and a face at once
         // - and keeps them when the request below fails for want of a network.
         restore()
-        if (token.isNullOrBlank()) {
-            loaded = true
-            return
-        }
+        // Not marked loaded without a token. The app asks for this the moment it
+        // opens, which on a fresh install is the login screen: marking it loaded
+        // there told every screen after sign-in that the fetch had been done, and
+        // the profile stayed empty until the app was restarted.
+        if (token.isNullOrBlank()) return
         when (val result = MessengerApi.me(token)) {
             is ApiResult.Success -> {
                 profile = result.data
