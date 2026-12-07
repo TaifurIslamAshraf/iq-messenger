@@ -105,6 +105,7 @@ fun PersonScreen(
 
     var profile by remember(uid) { mutableStateOf<PublicProfile?>(null) }
     var failed by remember(uid) { mutableStateOf<String?>(null) }
+    var reporting by remember(uid) { mutableStateOf(false) }
 
     LaunchedEffect(uid, token) {
         if (uid.isBlank()) return@LaunchedEffect
@@ -228,6 +229,23 @@ fun PersonScreen(
                     }
                 }
 
+                // Offered even when the profile can't be read: someone who has
+                // blocked you can still have sent you something worth reporting.
+                if (uid.isNotBlank()) {
+                    Spacer(Modifier.height(d.gapXl))
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(d.radiusMd))
+                            .clickable { reporting = true }
+                            .padding(horizontal = d.gapMd, vertical = d.gapSm),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(IqIcons.ShieldOutline, null, Modifier.size(d.iconSm), tint = Crimson)
+                        Spacer(Modifier.width(d.gapXs))
+                        Text("Report $name", style = MaterialTheme.typography.titleMedium, color = Crimson)
+                    }
+                }
+
                 Spacer(Modifier.height(d.gapXxl))
             }
         }
@@ -257,6 +275,15 @@ fun PersonScreen(
                 )
             }
         }
+    }
+
+    if (reporting) {
+        ReportSheet(
+            subject = ReportSubject.Person(uid, name),
+            token = token,
+            onReported = {},
+            onDismiss = { reporting = false }
+        )
     }
 }
 

@@ -552,6 +552,8 @@ fun ChatScreen(
     var sharedOpen by remember(conversationId) { mutableStateOf(false) }
     var peerOpen by remember(conversationId) { mutableStateOf(false) }
     var permissionsOpen by remember(conversationId) { mutableStateOf(false) }
+    // A message or the person being reported, while the report sheet is up.
+    var reporting by remember(conversationId) { mutableStateOf<ReportSubject?>(null) }
     // The picture being looked at full screen, if any.
     var viewing by remember(conversationId) { mutableStateOf<Message?>(null) }
 
@@ -1486,6 +1488,9 @@ fun ChatScreen(
                 },
                 onDetails = { peerOpen = true },
                 onPermissions = { permissionsOpen = true },
+                onReport = peer?.uid?.takeIf { it.isNotBlank() }?.let { uid ->
+                    { reporting = ReportSubject.Person(uid, person.name) }
+                },
                 canCall = access.canCall
             )
 
@@ -1823,7 +1828,29 @@ fun ChatScreen(
                 moreFor = null
                 showInfo(message)
             },
+            onReport = {
+                moreFor = null
+                reporting = ReportSubject.Message(message.id, person.name)
+            },
             onDismiss = { moreFor = null }
+        )
+    }
+
+    reporting?.let { subject ->
+        ReportSheet(
+            subject = subject,
+            token = token,
+            onReported = { receipt ->
+                // A child-safety report hides the message from this account on the
+                // server; the thread and the chat list follow without a refetch.
+                receipt.hiddenMessageId?.let { hidden ->
+                    scope.launch {
+                        ChatMessages.forget(context, hidden)
+                        ChatRepository.invalidate()
+                    }
+                }
+            },
+            onDismiss = { reporting = null }
         )
     }
 
@@ -1935,6 +1962,12 @@ fun ChatScreen(
                     open(person.name)
                 } else {
                     sharedOpen = true
+                }
+            },
+            onReport = peer?.uid?.takeIf { it.isNotBlank() }?.let { uid ->
+                {
+                    peerOpen = false
+                    reporting = ReportSubject.Person(uid, person.name)
                 }
             },
             onDismiss = { peerOpen = false }
@@ -2144,10 +2177,14 @@ private fun MessageActions(
     onDelete: (Boolean) -> Unit,
     onForward: () -> Unit,
     onInfo: () -> Unit,
+    onReport: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val d = IqTheme.dimens
     val age = System.currentTimeMillis() - message.createdAt
+    // Somebody else's message the server has: a deleted one has nothing left to
+    // report, so the person is reported from the menu instead.
+    val canReport = !mine && !message.isDeleted && message.id.isNotBlank()
     val canEdit = mine && message.type == "text" && !message.isDeleted && age < EDIT_WINDOW_MS
     val canUnsend = mine && !message.isDeleted && age < UNSEND_WINDOW_MS
 
@@ -2165,6 +2202,7 @@ private fun MessageActions(
             if (canEdit) ActionRow(IqIcons.Edit, "Edit message", onEdit)
             if (canUnsend) ActionRow(IqIcons.Trash, "Unsend for everyone") { onDelete(true) }
             ActionRow(IqIcons.Trash, "Delete for me") { onDelete(false) }
+            if (canReport) ActionRow(IqIcons.ShieldOutline, "Report", onReport)
         }
     }
 }
@@ -2655,6 +2693,8 @@ private fun ChatTopBar(
     onDetails: () -> Unit = {},
     /** What this person may do here: for now, whether they may call. */
     onPermissions: () -> Unit = {},
+    /** Reporting the person, with this chat as the evidence; null while who they are is unknown. */
+    onReport: (() -> Unit)? = null,
     /** Whether they let this phone call them; only changes what a screen reader hears. */
     canCall: Boolean = true
 ) {
@@ -2776,6 +2816,15 @@ private fun ChatTopBar(
                             onPermissions()
                         }
                     )
+                    onReport?.let { report ->
+                        DropdownMenuItem(
+                            text = { Text("Report", color = Crimson) },
+                            onClick = {
+                                menuOpen = false
+                                report()
+                            }
+                        )
+                    }
                 }
             }
         }

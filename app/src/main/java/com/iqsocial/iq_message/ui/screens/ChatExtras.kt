@@ -983,6 +983,8 @@ fun PeerProfileSheet(
     onVideoCall: () -> Unit,
     onSearch: () -> Unit,
     onShared: () -> Unit,
+    /** Null while who they are is unknown. */
+    onReport: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val d = IqTheme.dimens
@@ -1088,6 +1090,10 @@ fun PeerProfileSheet(
             PeerAction(IqIcons.Gallery, "Shared media") {
                 onDismiss()
                 onShared()
+            }
+            onReport?.let { report ->
+                HairlineDivider()
+                PeerAction(IqIcons.ShieldOutline, "Report ${person.name}", report)
             }
         }
     }
