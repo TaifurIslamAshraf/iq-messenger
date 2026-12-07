@@ -111,6 +111,15 @@ object ChatMessages {
         ChatStore.of(context).chats()
             .countFrom(message.conversationId, message.createdAt, message.seq)
 
+    /**
+     * Takes a message off this phone that the server has already hidden from this
+     * account, as a child-safety report does. Nothing is queued: the server did it.
+     */
+    suspend fun forget(context: Context, serverId: String) {
+        val dao = ChatStore.of(context).chats()
+        dao.messageByServerId(serverId)?.let { dao.dropMessage(it.clientId) }
+    }
+
     /** Anything left mid-send when the app stopped is put back in the queue. */
     suspend fun recoverInterrupted(context: Context) {
         ChatStore.of(context).chats().requeueInterrupted()
