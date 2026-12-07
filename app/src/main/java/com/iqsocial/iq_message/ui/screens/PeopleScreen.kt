@@ -80,6 +80,9 @@ import kotlinx.coroutines.launch
  * as a phone would; anyone else under their IQ Social name.
  */
 @OptIn(ExperimentalMaterial3Api::class)
+/** The "New group" row. Off: it has nowhere to go yet. */
+private const val NEW_GROUP_SHOWN = false
+
 @Composable
 fun PeopleScreen(onOpenChat: (String) -> Unit, onFindPeople: () -> Unit = {}) {
     SystemBarIcons(darkIcons = true)
@@ -142,11 +145,6 @@ fun PeopleScreen(onOpenChat: (String) -> Unit, onFindPeople: () -> Unit = {}) {
                 onClick = onFindPeople,
                 iconSize = d.iconLg
             )
-            CircleIconButton(
-                icon = IqIcons.MoreVert,
-                contentDescription = "More options",
-                onClick = {}
-            )
         }
         PullToRefreshBox(
             isRefreshing = ContactsRepository.syncing || PeopleRepository.loading,
@@ -176,7 +174,8 @@ fun PeopleScreen(onOpenChat: (String) -> Unit, onFindPeople: () -> Unit = {}) {
                     }
                 }
 
-                if (!results.isSearch) {
+                // "New group" stays hidden until groups can be made from here.
+                if (NEW_GROUP_SHOWN && !results.isSearch) {
                     item {
                         Row(
                             Modifier

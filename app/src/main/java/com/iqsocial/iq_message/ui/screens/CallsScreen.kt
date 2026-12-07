@@ -163,17 +163,6 @@ fun CallsScreen(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
-            CircleIconButton(
-                icon = IqIcons.PersonAdd,
-                contentDescription = "New call",
-                onClick = {},
-                iconSize = d.iconLg
-            )
-            CircleIconButton(
-                icon = IqIcons.MoreVert,
-                contentDescription = "More options",
-                onClick = {}
-            )
         }
         PullToRefreshBox(
             // Only once there is a list to pull: the first load has a spinner of its

@@ -1,5 +1,6 @@
 package com.iqsocial.iq_message
 
+import com.iqsocial.iq_message.data.analytics.Telemetry
 import com.iqsocial.iq_message.ui.screens.DeleteAccountScreen
 import android.net.Uri
 import android.app.Activity
@@ -214,6 +215,37 @@ sealed interface Route {
 }
 
 /**
+ * A route as Analytics names it: what kind of screen, never whose.
+ *
+ * Spelled out rather than taken from the class name, for two reasons. A release
+ * build is minified, and `Route.Chat` would arrive as `a.b`. And a route's fields
+ * are conversation ids and people - which must not end up in an analytics table.
+ */
+private fun screenName(route: Route, tab: HomeTab): String = when (route) {
+    Route.Login -> "login"
+    Route.Signup -> "signup"
+    Route.ForgotPassword -> "forgot_password"
+    Route.Home -> "home_" + tab.label.lowercase()
+    Route.PeopleSearch -> "people_search"
+    is Route.Chat -> "chat"
+    is Route.ThreadSearch -> "chat_search_in_thread"
+    is Route.SharedMedia -> "shared_media"
+    Route.QrCode -> "qr_code"
+    Route.ChatSearch -> "chat_search"
+    is Route.Reels -> "reels"
+    Route.EditProfile -> "edit_profile"
+    Route.Referrals -> "referrals"
+    Route.Privacy -> "privacy"
+    Route.Notifications -> "notification_settings"
+    Route.DeleteAccount -> "delete_account"
+    is Route.CropPicture -> "crop_picture"
+    is Route.PersonProfile -> "person_profile"
+    Route.IncomingCall -> "incoming_call"
+    Route.VideoCall -> "video_call"
+    Route.AudioCall -> "audio_call"
+}
+
+/**
  * Whether this route is one of the call screens.
  *
  * Asked by the two things that have to agree about it: what the move between screens
@@ -294,6 +326,12 @@ fun IqApp(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val session = remember { SessionStore(context) }
+
+    // Which screen is showing, for Analytics and as a breadcrumb in crash reports.
+    // The app is one activity, so Firebase cannot see screens by itself.
+    LaunchedEffect(nav.current, tab) {
+        Telemetry.screen(screenName(nav.current, tab))
+    }
     // Photos survive eviction from memory here, so scrolling back to one does not
     // fetch it again.
     LaunchedEffect(Unit) {
@@ -315,6 +353,20 @@ fun IqApp(
         CallCenter.init(context)
         CallService.ensureChannel(context)
         RingingNotification.ensureChannel(context)
+    }
+
+    /**
+     * The new account's profile and settings, fetched the moment it signs in.
+     *
+     * The effect above runs once, when the app opens - on a fresh install that is
+     * the login screen, with no token, so it fetched nothing. Without this the
+     * profile tab and every "You" waited until the app was next restarted.
+     */
+    fun loadAccount() {
+        scope.launch {
+            MeRepository.load(session.token)
+            SettingsRepository.load(session.token)
+        }
     }
 
     /**
@@ -787,6 +839,7 @@ fun IqApp(
          * for whoever signs in next.
          */
         val signOut: () -> Unit = {
+            Telemetry.loggedOut()
             // Before the session goes: unregistering needs the token it
             // is about to discard, and without it this account keeps
             // ringing a phone that has signed out of it.
@@ -909,13 +962,21 @@ fun IqApp(
 
             when (route) {
                 Route.Login -> LoginScreen(
-                    onLoggedIn = { nav.replaceAll(Route.Home) },
+                    onLoggedIn = {
+                        nav.replaceAll(Route.Home)
+                        loadAccount()
+                        Telemetry.loggedIn(session.load()?.uid)
+                    },
                     onSignUp = { nav.push(Route.Signup) },
                     onForgotPassword = { nav.push(Route.ForgotPassword) }
                 )
 
                 Route.Signup -> SignupScreen(
-                    onRegistered = { nav.replaceAll(Route.Home) },
+                    onRegistered = {
+                        nav.replaceAll(Route.Home)
+                        loadAccount()
+                        Telemetry.signedUp(session.load()?.uid)
+                    },
                     onLogin = { nav.pop() },
                     onBack = { nav.pop() }
                 )

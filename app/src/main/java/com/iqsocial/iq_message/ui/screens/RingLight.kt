@@ -44,6 +44,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
@@ -66,10 +67,10 @@ import com.iqsocial.iq_message.ui.theme.IqTheme
  */
 object RingLight {
 
-    /** How much of the screen is light, 0 (a thin rim) to 1 (a small window). */
+    /** How much of the screen is light, 0 (a thin rim) to 1 (a small window). Starts thin: the lamp gives much of the light. */
     var strength by mutableFloatStateOf(DEFAULT_STRENGTH)
 
-    const val DEFAULT_STRENGTH = 0.5f
+    const val DEFAULT_STRENGTH = 0f
 }
 
 /**
@@ -169,11 +170,16 @@ private const val MAX_LIFT = 0.42f
 private const val LUX_SMOOTHING = 0.15f
 
 /**
- * The light itself: white everywhere but an oval in the middle.
+ * The light itself: a lit frame round the call, and a lamp at the top of it.
  *
- * Drawn off-screen and then cut, so the oval is a real hole showing the call
+ * The light stays on the frame and the lamp, and the call inside stays clean. A
+ * glow spilling inward from the edges, a halo and a cone under the lamp were tried
+ * and taken out: over the picture they read as a white haze on the video, not as
+ * light on the face.
+ *
+ * Drawn off-screen and then cut, so the window is a real hole showing the call
  * beneath rather than a dark shape painted over it. Takes no touches, so a tap on
- * the white still reaches the picture and puts the controls away as usual.
+ * the light still reaches the picture and puts the controls away as usual.
  */
 @Composable
 fun RingLightOverlay(strength: Float, modifier: Modifier = Modifier) {
@@ -183,20 +189,41 @@ fun RingLightOverlay(strength: Float, modifier: Modifier = Modifier) {
             .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
     ) {
         val s = strength.coerceIn(0f, 1f)
-        drawRect(LIGHT_COLOUR)
-        val holeW = size.width * (0.92f - 0.5f * s)
-        val holeH = size.height * (0.78f - 0.42f * s)
-        // A rounded rectangle rather than an oval. An oval this tall is mostly
-        // curve: it cut the call down to a narrow egg and filled its corners
-        // with white. Softly rounded corners keep the window the shape of the
-        // picture inside it.
-        val corner = minOf(holeW, holeH) * HOLE_ROUNDING
+        drawRect(FRAME_COLOUR)
+
+        // The window: a thin rim at the bottom of the slider, a small window at
+        // the top of it. A little lower than centred, the way the screenshot has
+        // it - more frame under the face than over it.
+        val holeW = size.width * (0.96f - 0.5f * s)
+        val holeH = size.height * (0.90f - 0.42f * s)
+        val left = (size.width - holeW) / 2f
+        val top = (size.height - holeH) * 0.42f
+        val corner = WINDOW_CORNER.toPx()
         drawRoundRect(
             color = Color.Black,
-            topLeft = Offset((size.width - holeW) / 2f, (size.height - holeH) / 2f),
+            topLeft = Offset(left, top),
             size = Size(holeW, holeH),
             cornerRadius = CornerRadius(corner, corner),
             blendMode = BlendMode.Clear
+        )
+
+        // The lamp: centred, half the window's width.
+        val barW = holeW * LAMP_WIDTH
+        val barH = LAMP_HEIGHT.toPx()
+        val barTop = top + LAMP_GAP.toPx()
+        val cx = size.width / 2f
+        // The bar: a solid core inside a slightly larger rim, so it reads as lit.
+        drawRoundRect(
+            color = FRAME_COLOUR,
+            topLeft = Offset(cx - barW / 2f - barH * 0.3f, barTop - barH * 0.3f),
+            size = Size(barW + barH * 0.6f, barH * 1.6f),
+            cornerRadius = CornerRadius(barH, barH)
+        )
+        drawRoundRect(
+            color = Color.White,
+            topLeft = Offset(cx - barW / 2f, barTop),
+            size = Size(barW, barH),
+            cornerRadius = CornerRadius(barH / 2f, barH / 2f)
         )
     }
 }
@@ -297,11 +324,16 @@ private fun Context.findActivity(): Activity? {
     return null
 }
 
-/** Slightly warm, the way a ring light is: pure white on a face reads cold and blue. */
-private val LIGHT_COLOUR = Color(0xFFFFF7EE).copy(alpha = 0.8f)
+/** Pure white, as bright as the panel goes: a flash, not a tint. */
+private val FRAME_COLOUR = Color.White
 
-/** How round the window's corners are, as a share of its shorter side. */
-private const val HOLE_ROUNDING = 0.16f
+/** How round the window's corners are. */
+private val WINDOW_CORNER = 28.dp
+
+/** The lamp: its share of the window's width, its thickness, and its gap from the top. */
+private const val LAMP_WIDTH = 0.5f
+private val LAMP_HEIGHT = 9.dp
+private val LAMP_GAP = 8.dp
 
 /** Below this the switch is offered. */
 private const val DARK_BELOW_LUX = 15f

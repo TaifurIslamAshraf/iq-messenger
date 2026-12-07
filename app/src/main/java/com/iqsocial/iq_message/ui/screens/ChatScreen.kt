@@ -20,7 +20,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -547,6 +546,9 @@ fun ChatScreen(
     }
     var recordingMs by remember { mutableStateOf(0L) }
     var recording by remember { mutableStateOf(false) }
+    var recordingPaused by remember { mutableStateOf(false) }
+    /** The latest loudness readings, oldest first, for the live waveform. */
+    var recordingLevels by remember { mutableStateOf<List<Int>>(emptyList()) }
     var info by remember(conversationId) { mutableStateOf<MessageInfo?>(null) }
     var searchOpen by remember(conversationId) { mutableStateOf(false) }
     var sharedOpen by remember(conversationId) { mutableStateOf(false) }
@@ -1373,7 +1375,9 @@ fun ChatScreen(
         }
         if (recorder.start()) {
             recording = true
+            recordingPaused = false
             recordingMs = 0L
+            recordingLevels = emptyList()
         } else {
             threadError = "Could not start recording"
         }
@@ -1382,26 +1386,44 @@ fun ChatScreen(
     fun finishRecording(send: Boolean) {
         if (!recording) return
         recording = false
+        recordingPaused = false
         if (!send) {
             recorder.cancel()
             return
         }
         val result = recorder.stop()
         if (result == null) {
-            threadError = "Hold to record, release to send"
+            threadError = "Too short to send"
             return
         }
         sendVoice(result)
     }
 
-    // Only the visible timer. The waveform is the recorder's own business now -
+    /** The pause button in the recording bar: holds the recording, or carries on. */
+    fun toggleRecordingPause() {
+        if (!recording) return
+        val ok = if (recordingPaused) recorder.resume() else recorder.pause()
+        if (ok) recordingPaused = recorder.isPaused
+        else threadError = "This phone could not pause the recording"
+    }
+
+    // What the recording bar draws: the time and the live waveform, both read from
+    // the recorder. The waveform that is sent is the recorder's own business -
     // tying it to this loop meant a recording could arrive the right length and
-    // completely flat, with nothing to say why.
+    // completely flat, with nothing to say why - this only looks at it.
     LaunchedEffect(recording) {
         while (recording) {
             delay(100)
-            recordingMs += 100
+            recordingMs = recorder.elapsedMs()
+            recordingLevels = recorder.recent(LIVE_WAVE_SAMPLES)
         }
+    }
+
+    // Tap to record means a recording can still be going when the chat is left:
+    // the back gesture, a notification, another chat. Nobody is there to send it,
+    // so it is thrown away rather than left holding the microphone.
+    DisposableEffect(Unit) {
+        onDispose { if (recorder.isRecording) recorder.cancel() }
     }
 
     fun sendLive(text: String) {
@@ -1705,8 +1727,16 @@ fun ChatScreen(
                 trayOpen = trayOpen,
                 recording = recording,
                 recordingMs = recordingMs,
-                onHoldStart = { startRecording() },
-                onHoldEnd = { send -> finishRecording(send) },
+                recordingPaused = recordingPaused,
+                recordingLevels = recordingLevels,
+                onRecordStart = {
+                    emojiOpen = false
+                    trayOpen = false
+                    startRecording()
+                },
+                onRecordPause = { toggleRecordingPause() },
+                onRecordCancel = { finishRecording(send = false) },
+                onRecordSend = { finishRecording(send = true) },
                 onSend = {
                     emojiOpen = false
                     trayOpen = false
@@ -2634,43 +2664,101 @@ private fun String.dropLastEmoji(): String {
     return substring(0, end)
 }
 
-/** How far the finger must travel left before a release cancels instead of sends. */
-private const val CANCEL_SLIDE_PX = 120f
+/** Raw loudness readings the live waveform is drawn from: about six seconds' worth. */
+private const val LIVE_WAVE_SAMPLES = 100
 
-/** Replaces the text field while the mic is held. */
+/**
+ * The recording itself, in place of the text field: pause, a live waveform, the time.
+ *
+ * The waveform runs right to left, newest at the right edge, and what has not been
+ * said yet - or was silence - is a row of dots, so a quiet stretch still shows the
+ * recording is going rather than looking stopped.
+ */
 @Composable
-private fun RowScope.RecordingField(elapsedMs: Long) {
+private fun RowScope.RecordingField(
+    elapsedMs: Long,
+    paused: Boolean,
+    levels: List<Int>,
+    onPause: () -> Unit
+) {
     val d = IqTheme.dimens
     Row(
         Modifier
             .weight(1f)
-            .heightIn(min = d.fieldHeight)
+            .height(d.fieldHeight)
             .clip(CircleShape)
-            .background(CrimsonTint)
-            .padding(horizontal = d.gapLg, vertical = d.gapSm),
+            .background(Crimson)
+            .padding(start = d.gapXs, end = d.gapLg),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
             Modifier
-                .size(d.gapSm)
+                .size(d.fieldHeight - d.gapSm)
                 .clip(CircleShape)
-                .background(Crimson)
-        )
+                .background(Color.White)
+                .clickable(onClick = onPause),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                if (paused) IqIcons.Mic else IqIcons.Pause,
+                if (paused) "Carry on recording" else "Pause recording",
+                Modifier.size(d.iconSm),
+                tint = Crimson
+            )
+        }
+        Spacer(Modifier.width(d.gapSm))
+        Canvas(
+            Modifier
+                .weight(1f)
+                .height(d.icon)
+        ) {
+            val slot = 4.dp.toPx()
+            val bar = 2.4.dp.toPx()
+            val dot = 1.3.dp.toPx()
+            val count = (size.width / slot).toInt().coerceAtLeast(1)
+            // Two readings to a bar, the louder of them: a reading every 60 ms
+            // scrolls too fast to read, and the louder one keeps the peaks.
+            val bars = levels.chunked(2) { it.max() }.takeLast(count)
+            val mid = size.height / 2f
+            for (i in 0 until count) {
+                val x = size.width - (count - i) * slot + slot / 2f
+                val at = i - (count - bars.size)
+                val loud = if (at >= 0) liveLoudness(bars[at]) else 0f
+                val colour = Color.White.copy(alpha = if (paused) 0.6f else 1f)
+                if (loud <= 0.05f) {
+                    drawCircle(colour, radius = dot, center = Offset(x, mid))
+                } else {
+                    val h = (size.height * loud).coerceAtLeast(bar)
+                    drawRoundRect(
+                        colour,
+                        topLeft = Offset(x - bar / 2f, mid - h / 2f),
+                        size = androidx.compose.ui.geometry.Size(bar, h),
+                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(bar / 2f)
+                    )
+                }
+            }
+        }
         Spacer(Modifier.width(d.gapSm))
         Text(
             elapsed(elapsedMs),
             style = MaterialTheme.typography.bodyLarge,
-            color = Ink
-        )
-        Spacer(Modifier.weight(1f))
-        Text(
-            "Slide left to cancel",
-            style = MaterialTheme.typography.bodyMedium,
-            color = InkMuted,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            color = Color.White,
+            maxLines = 1
         )
     }
+}
+
+/**
+ * A microphone reading as a bar height, 0..1.
+ *
+ * On a log scale, as hearing is, and with a floor: a quiet room reads a few
+ * hundred and should be dots, ordinary speech some thousands and should fill most
+ * of the height.
+ */
+private fun liveLoudness(level: Int): Float {
+    if (level <= 0) return 0f
+    val db = kotlin.math.ln(1f + level) / kotlin.math.ln(32768f)
+    return ((db - 0.55f) / 0.4f).coerceIn(0f, 1f)
 }
 
 private fun elapsed(ms: Long): String {
@@ -3086,7 +3174,7 @@ private fun UploadQueue.Outgoing.toBubble(): Message = Message(
     time = when {
         failed -> "not sent"
         waiting -> "waiting for a connection"
-        compressing >= 0f -> "compressing video"
+        compressing -> "compressing video"
         else -> "sending"
     },
     fromMe = true,
@@ -3100,7 +3188,7 @@ private fun UploadQueue.Outgoing.toBubble(): Message = Message(
     localUri = uri.toString(),
     // The ring fills once for compressing and again for sending; the label under
     // the bubble says which.
-    uploadProgress = if (compressing >= 0f) compressing else progress,
+    uploadProgress = progress,
     uploadFailed = failed,
     status = if (failed) DeliveryStatus.FAILED else DeliveryStatus.SENDING,
     createdAt = startedAt,
@@ -4462,8 +4550,12 @@ private fun Composer(
     trayOpen: Boolean = false,
     recording: Boolean = false,
     recordingMs: Long = 0L,
-    onHoldStart: () -> Unit = {},
-    onHoldEnd: (Boolean) -> Unit = {},
+    recordingPaused: Boolean = false,
+    recordingLevels: List<Int> = emptyList(),
+    onRecordStart: () -> Unit = {},
+    onRecordPause: () -> Unit = {},
+    onRecordCancel: () -> Unit = {},
+    onRecordSend: () -> Unit = {},
     onFieldFocused: () -> Unit = {},
     onCamera: () -> Unit = {}
 ) {
@@ -4491,6 +4583,34 @@ private fun Composer(
             .background(Paper)
     ) {
         HairlineDivider()
+        if (recording) {
+            // The whole bar while recording: bin, the recording itself, send.
+            // Nothing else is offered, because nothing else can be done with a
+            // recording in progress than keep it or throw it away.
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = d.gapXs, vertical = d.gapSm),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CircleIconButton(
+                    icon = IqIcons.Trash,
+                    contentDescription = "Delete recording",
+                    onClick = onRecordCancel,
+                    iconSize = d.iconLg,
+                    tint = Crimson
+                )
+                RecordingField(recordingMs, recordingPaused, recordingLevels, onRecordPause)
+                CircleIconButton(
+                    icon = IqIcons.Send,
+                    contentDescription = "Send recording",
+                    onClick = onRecordSend,
+                    iconSize = d.iconLg,
+                    tint = Crimson
+                )
+            }
+            return@Column
+        }
         Row(
             Modifier
                 .fillMaxWidth()
@@ -4523,10 +4643,7 @@ private fun Composer(
                     tint = if (trayOpen) Crimson else Ink
                 )
             }
-            if (recording) {
-                RecordingField(recordingMs)
-                Spacer(Modifier.width(d.gapSm))
-            } else Row(
+            Row(
                 Modifier
                     .weight(1f)
                     .heightIn(min = d.fieldHeight)
@@ -4577,41 +4694,15 @@ private fun Composer(
                     .size(d.fieldHeight)
                     .widthIn(min = 48.dp)
                     .clip(CircleShape)
-                    .background(if (recording) Ink else Crimson)
-                    .then(
-                        if (hasText) {
-                            Modifier.clickable(onClick = onSend)
-                        } else {
-                            // Hold to record, release to send, slide away to cancel -
-                            // the gesture people already know from every messenger.
-                            Modifier.pointerInput(Unit) {
-                                awaitPointerEventScope {
-                                    while (true) {
-                                        awaitFirstDown(requireUnconsumed = false)
-                                        onHoldStart()
-                                        var cancelled = false
-                                        while (true) {
-                                            val event = awaitPointerEvent()
-                                            val pointer = event.changes.firstOrNull() ?: break
-                                            if (pointer.position.x < -CANCEL_SLIDE_PX) {
-                                                cancelled = true
-                                            }
-                                            if (!pointer.pressed) {
-                                                pointer.consume()
-                                                break
-                                            }
-                                        }
-                                        onHoldEnd(!cancelled)
-                                    }
-                                }
-                            }
-                        }
-                    ),
+                    .background(Crimson)
+                    // Tap to record. The bar then turns into the recording, with
+                    // its own bin and send, so nothing has to be held down.
+                    .clickable(onClick = if (hasText) onSend else onRecordStart),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = if (hasText) IqIcons.Send else IqIcons.Mic,
-                    contentDescription = if (hasText) "Send" else "Hold to record",
+                    contentDescription = if (hasText) "Send" else "Record a voice message",
                     modifier = Modifier.size(d.icon),
                     tint = Color.White
                 )

@@ -6,6 +6,9 @@ plugins {
     alias(libs.plugins.kotlin.compose)
     // Reads app/google-services.json and generates the Firebase config resources.
     alias(libs.plugins.google.services)
+    // Crash reports in the Firebase console. On a minified release build it also
+    // uploads the R8 mapping, so the stack traces there read as source, not a.b.c.
+    alias(libs.plugins.firebase.crashlytics)
     // Generates the Room DAOs. The only code generator in the project, and it earns
     // its place: the alternative is hand-written SQL for every read and write.
     alias(libs.plugins.ksp)
@@ -182,6 +185,8 @@ dependencies {
     implementation(libs.socket.io.client) { exclude(group = "org.json", module = "json") }
     implementation(platform(libs.firebase.bom))
     implementation(libs.firebase.messaging)
+    implementation(libs.firebase.analytics)
+    implementation(libs.firebase.crashlytics)
     implementation(libs.livekit.android)
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)

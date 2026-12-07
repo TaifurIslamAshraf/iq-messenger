@@ -101,9 +101,10 @@ fun ChatsScreen(
     onOpenChat: (String) -> Unit,
     onNewMessage: () -> Unit,
     /** A reel in the strip was tapped; the index is its place in [ReelsFeed]. */
-    onOpenReel: (Int) -> Unit = {},
-    /** The search icon: opens the search screen. */
-    onSearch: () -> Unit = {}
+    /** Null hides the strip, as in the floating window, where a reel has nowhere to open. */
+    onOpenReel: ((Int) -> Unit)? = null,
+    /** The search icon: opens the search screen. Null hides it. */
+    onSearch: (() -> Unit)? = null
 ) {
     SystemBarIcons(darkIcons = true)
     val d = IqTheme.dimens
@@ -253,7 +254,7 @@ fun ChatsScreen(
                 ) {
 
                 // Reels at the top of the list, under the title.
-                item(key = "reels") {
+                if (onOpenReel != null) item(key = "reels") {
                     Spacer(Modifier.height(d.gapMd))
                     ReelsStrip(onOpen = onOpenReel)
                 }

@@ -13,9 +13,11 @@ import com.iqsocial.iq_message.data.local.UploadRow
 import com.iqsocial.iq_message.data.remote.ApiResult
 import com.iqsocial.iq_message.data.remote.MediaApi
 import com.iqsocial.iq_message.data.media.VoiceWaveforms
+import com.iqsocial.iq_message.data.net.Reachability
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -74,12 +76,6 @@ object UploadQueue {
         /** Voice only: what the bubble needs to draw itself before it has been sent. */
         val durationMs: Long = 0L,
         val waveform: List<Int> = emptyList(),
-        /**
-         * 0..1 while a video is being made smaller before it goes, -1 otherwise.
-         * Its own figure rather than folded into [progress]: compressing and sending
-         * are two waits, and the bubble says which one it is in.
-         */
-        val compressing: Float = -1f,
         /**
          * When it was picked.
          *
@@ -193,6 +189,7 @@ object UploadQueue {
      */
     fun discard(context: Context, clientId: String) {
         dropOutgoing(clientId)
+        tries -= clientId
         replies -= clientId
         val app = context.applicationContext
         scope.launch {
@@ -469,6 +466,39 @@ object UploadQueue {
         }
     }
 
+    /**
+     * How many times in a row each upload has stopped for the network.
+     *
+     * For the wait before the next go, which grows: a server that is down answers
+     * every try with a timeout, and trying every few seconds for an hour would be
+     * a phone busy doing nothing.
+     */
+    private val tries = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+    /**
+     * Another go at an upload the network stopped, once there is a network.
+     *
+     * The network coming back is not enough on its own, because of when it comes
+     * back. A connection that goes mid-upload does not fail at once: the socket
+     * hangs until it times out, which can be a minute or two. If the network
+     * returns inside that minute, the call to pick the upload up finds it still
+     * running and leaves it, and when it does time out there is no network change
+     * left to wake it - it waited for good. So the upload asks for its own retry:
+     * now, if the phone is online, or when it is, through [Reachability].
+     */
+    private fun tryAgainLater(context: Context, token: String, clientId: String) {
+        val n = tries.merge(clientId, 1) { a, b -> a + b } ?: 1
+        val wait = minOf(RETRY_FIRST_MS shl (n - 1).coerceAtMost(4), RETRY_MAX_MS)
+        scope.launch {
+            delay(wait)
+            // Offline: the network coming back calls resume, which starts it.
+            if (!Reachability.online) return@launch
+            val listed = outgoing.firstOrNull { it.clientId == clientId } ?: return@launch
+            if (!listed.waiting || clientId in running) return@launch
+            run(context.applicationContext, token, clientId)
+        }
+    }
+
     private suspend fun run(context: Context, token: String, clientId: String) {
         // One run per upload at a time, however many ways it is asked for -
         // the network coming back and the socket reconnecting can both say so.
@@ -484,8 +514,12 @@ object UploadQueue {
              * waits instead, and the next reconnect picks it up.
              */
             fun stop(message: String, offline: Boolean) {
-                if (offline) update { it.copy(waiting = true, error = "") }
-                else update { it.copy(failed = true, waiting = false, error = message) }
+                if (offline) {
+                    update { it.copy(waiting = true, error = "") }
+                    tryAgainLater(context, token, clientId)
+                } else {
+                    update { it.copy(failed = true, waiting = false, error = message) }
+                }
             }
 
             val dao = ChatStore.of(context).chats()
@@ -504,35 +538,26 @@ object UploadQueue {
                     stop("That file is no longer there", offline = false)
                     return
                 }
-                // A video goes up smaller unless HD was on - the same switch, and the
-                // same reasoning, as a photo. Done before preparing, so the
-                // declaration, the thumbnail and the bytes sent all describe the
-                // smaller file. Whatever goes wrong in it, the original is sent.
-                val toSend = if (stored.kind == "video" && !stored.hd) {
-                    update { it.copy(compressing = 0f) }
-                    val smaller = VideoCompressor.compress(
-                        context,
-                        source,
-                        File(source.parentFile, "$clientId.small.mp4")
-                    ) { p -> update { it.copy(compressing = p) } }
-                    update { it.copy(compressing = -1f) }
-                    smaller ?: source
-                } else {
-                    source
-                }
+                // A video is brought down to the standard size inside prepare - see
+                // VideoCompressor - and the bubble shows how far it has got.
                 val prepared = if (stored.kind == "voice") {
                     MediaPreparer.voiceUpload(source, stored.durationMs, stored.waveform.toBars())
                 } else {
-                    MediaPreparer.prepare(context, Uri.fromFile(toSend), hd = stored.hd)
-                        .getOrElse {
-                            if (toSend != source) runCatching { toSend.delete() }
-                            stop(it.message ?: "Could not read that file", offline = false)
-                            return
+                    val measured = MediaPreparer.prepare(
+                        context,
+                        Uri.fromFile(source),
+                        hd = stored.hd,
+                        onCompress = { done ->
+                            update { it.copy(compressing = true, compressed = done) }
                         }
+                    )
+                    update { it.copy(compressing = false) }
+                    measured.getOrElse {
+                        stop(it.message ?: "Could not read that file", offline = false)
+                        return
+                    }
                 }
                 val ready = keep(context, stored, prepared)
-                // Copied into the kept file by now, or not needed.
-                if (toSend != source) runCatching { toSend.delete() }
                 if (ready == null) {
                     stop("No room to keep that file", offline = false)
                     return
@@ -612,6 +637,7 @@ object UploadQueue {
                 mediaId = created.mediaId
             )
             dao.dropUpload(clientId)
+            tries -= clientId
             // The kept copy has done its job; the bytes are on the server now.
             runCatching { file.delete() }
             runCatching { thumb?.delete() }
@@ -692,4 +718,10 @@ object UploadQueue {
             val arr = JSONArray(this)
             (0 until arr.length()).map { arr.optInt(it) }
         }.getOrElse { emptyList() }
+
+    /** The first wait before an upload the network stopped is tried again. */
+    private const val RETRY_FIRST_MS = 3_000L
+
+    /** The longest wait between tries, however many there have been. */
+    private const val RETRY_MAX_MS = 60_000L
 }

@@ -24,6 +24,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.tooling.preview.Preview
+import com.iqsocial.iq_message.data.analytics.Telemetry
+import com.iqsocial.iq_message.data.auth.SessionStore
 import com.iqsocial.iq_message.data.call.CallAudio
 import com.iqsocial.iq_message.data.call.CallCenter
 import com.iqsocial.iq_message.data.call.CallEngine
@@ -58,6 +60,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Analytics and Crashlytics, told who is signed in before anything else runs.
+        Telemetry.init(this, SessionStore(this).load()?.uid)
         opened.value = conversationOf(intent)
         openCall.value = intent?.getBooleanExtra(EXTRA_OPEN_CALL, false) == true
         answerIfAsked(intent)

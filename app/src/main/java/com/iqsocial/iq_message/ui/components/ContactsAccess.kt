@@ -176,8 +176,9 @@ fun ContactsAccessDialog(
 
             Spacer(Modifier.height(d.gapSm))
             Text(
-                "See which of your contacts are already on IQ Social, so you can " +
-                    "message the people you already know.",
+                "IQ Message uploads the phone numbers from your contacts to our " +
+                    "servers to show who is already on IQ Message, so you can message " +
+                    "people you know.",
                 style = MaterialTheme.typography.bodyLarge,
                 color = InkMuted,
                 textAlign = TextAlign.Center,
@@ -187,7 +188,10 @@ fun ContactsAccessDialog(
             Spacer(Modifier.height(d.gapLg))
             // This line has to stay true: the sync request carries `phones` and
             // nothing else, so names really do stay on the device.
-            ReassuranceRow(IqIcons.Lock, "Only numbers are sent, never names")
+            ReassuranceRow(
+                IqIcons.Lock,
+                "Only phone numbers are uploaded to our servers, never names"
+            )
             Spacer(Modifier.height(d.gapSm))
             ReassuranceRow(IqIcons.Check, "You can turn this off any time in Settings")
 

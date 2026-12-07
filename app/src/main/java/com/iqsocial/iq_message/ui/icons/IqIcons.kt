@@ -530,6 +530,14 @@ object IqIcons {
 
     val PaperPlane = Send
 
+    /** Two rounded bars. */
+    val Pause = icon("Pause") {
+        fill {
+            roundRect(6.4f, 4.6f, 10.2f, 19.4f, 1.4f)
+            roundRect(13.8f, 4.6f, 17.6f, 19.4f, 1.4f)
+        }
+    }
+
     val PlayArrow = icon("PlayArrow") {
         fill {
             moveTo(8.4f, 5.3f)
