@@ -8,6 +8,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withLink
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -61,6 +68,8 @@ fun SignupScreen(
     var password by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf("") }
     var refCode by remember { mutableStateOf("") }
+    /** The Terms & Conditions and Privacy Policy, agreed to. No account without it. */
+    var agreed by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
 
@@ -85,6 +94,12 @@ fun SignupScreen(
     /** Step two: the number is known good, so only the form is left to fail on. */
     fun submit() {
         if (loading) return
+        // The button is held faded until the box is ticked; this is the same rule,
+        // said again, for anything that reaches submit another way.
+        if (!agreed) {
+            error = "Please agree to the Terms & Conditions and Privacy Policy to sign up."
+            return
+        }
         error = null
         loading = true
         scope.launch {
@@ -246,13 +261,28 @@ fun SignupScreen(
                     enabled = !loading
                 )
 
+                Spacer(Modifier.height(d.gapLg))
+                TermsAgreement(
+                    checked = agreed,
+                    onCheckedChange = {
+                        agreed = it
+                        if (it) error = null
+                    },
+                    enabled = !loading
+                )
+
                 if (error != null) {
                     Spacer(Modifier.height(d.gapMd))
                     AuthError(error)
                 }
 
                 Spacer(Modifier.height(d.gapXl))
-                AuthButton(text = "Create account", onClick = ::submit, loading = loading)
+                AuthButton(
+                    text = "Create account",
+                    onClick = ::submit,
+                    loading = loading,
+                    enabled = agreed
+                )
 
                 Spacer(Modifier.height(d.gapLg))
                 AuthSwitchRow(
@@ -263,5 +293,58 @@ fun SignupScreen(
                 )
             }
         }
+    }
+}
+
+private const val TERMS_URL = "https://iq-social.com/iq-message/terms-conditions"
+private const val PRIVACY_POLICY_URL = "https://iq-social.com/iq-message/privacy-policy"
+
+/**
+ * The box that has to be ticked before an account can be made, with the Terms &
+ * Conditions and Privacy Policy it agrees to as links.
+ *
+ * The links open in the browser - a `LinkAnnotation.Url` is handed to the system's
+ * URI handler, which is the browser for an https address. Tapping anywhere else on
+ * the line ticks the box, so it does not have to be hit exactly.
+ */
+@Composable
+private fun TermsAgreement(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    enabled: Boolean
+) {
+    val d = IqTheme.dimens
+    val link = TextLinkStyles(
+        style = SpanStyle(color = Crimson, fontWeight = FontWeight.SemiBold)
+    )
+    val text = buildAnnotatedString {
+        append("I agree to the ")
+        withLink(LinkAnnotation.Url(TERMS_URL, link)) { append("Terms & Conditions") }
+        append(" and ")
+        withLink(LinkAnnotation.Url(PRIVACY_POLICY_URL, link)) { append("Privacy Policy") }
+        append(".")
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled) { onCheckedChange(!checked) },
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Checkbox(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            enabled = enabled,
+            colors = CheckboxDefaults.colors(
+                checkedColor = Crimson,
+                uncheckedColor = InkMuted
+            )
+        )
+        Spacer(Modifier.width(d.gapXs))
+        Text(
+            text,
+            style = MaterialTheme.typography.bodyMedium,
+            color = Ink,
+            modifier = Modifier.weight(1f)
+        )
     }
 }

@@ -14,6 +14,7 @@ composeBom = "2026.02.01"
 socketIo = "2.1.2"
 googleServices = "4.4.3"
 firebaseBom = "34.1.0"
+firebaseCrashlyticsPlugin = "3.0.8"
 livekit = "2.29.0"
 # Room needs an annotation processor, and KSP is tied to the Kotlin version.
 ksp = "2.2.10-2.0.2"
@@ -48,6 +49,10 @@ socket-io-client = { group = "io.socket", name = "socket.io-client", version.ref
 # does not go through FCM, so this one is not a choice between libraries.
 firebase-bom = { group = "com.google.firebase", name = "firebase-bom", version.ref = "firebaseBom" }
 firebase-messaging = { group = "com.google.firebase", name = "firebase-messaging" }
+# Usage (screens, sign-ins) and crash reports in the Firebase console, beside the
+# push this app already gets from the same project.
+firebase-analytics = { group = "com.google.firebase", name = "firebase-analytics" }
+firebase-crashlytics = { group = "com.google.firebase", name = "firebase-crashlytics" }
 # Calls. The media never touches the messenger API: it hands back a LiveKit room and
 # a token, and this is what connects to it. There is no writing around it - the
 # alternative is WebRTC by hand.
@@ -86,5 +91,6 @@ ksp = { id = "com.google.devtools.ksp", version.ref = "ksp" }
 android-application = { id = "com.android.application", version.ref = "agp" }
 kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
 google-services = { id = "com.google.gms.google-services", version.ref = "googleServices" }
+firebase-crashlytics = { id = "com.google.firebase.crashlytics", version.ref = "firebaseCrashlyticsPlugin" }
 sentry-android = { id = "io.sentry.android.gradle", version.ref = "sentry" }
 

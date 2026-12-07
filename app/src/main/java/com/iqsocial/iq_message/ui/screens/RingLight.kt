@@ -45,10 +45,6 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.graphics.drawscope.withTransform
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
@@ -176,11 +172,10 @@ private const val LUX_SMOOTHING = 0.15f
 /**
  * The light itself: a lit frame round the call, and a lamp at the top of it.
  *
- * Drawn to read as light rather than as white paint. Paint stops at a hard edge;
- * light spills. So the frame is solid white, and from its inner edge a soft glow
- * runs into the picture and fades. A lamp bar sits at the top of the window, as
- * bright as white goes, with a halo round it and a faint cone of light falling
- * from it - the shape a real light in front of a face would make.
+ * The light stays on the frame and the lamp, and the call inside stays clean. A
+ * glow spilling inward from the edges, a halo and a cone under the lamp were tried
+ * and taken out: over the picture they read as a white haze on the video, not as
+ * light on the face.
  *
  * Drawn off-screen and then cut, so the window is a real hole showing the call
  * beneath rather than a dark shape painted over it. Takes no touches, so a tap on
@@ -212,65 +207,11 @@ fun RingLightOverlay(strength: Float, modifier: Modifier = Modifier) {
             blendMode = BlendMode.Clear
         )
 
-        // Light spilling in from the frame: rings stepping inwards, each fainter
-        // than the last. Rings rather than a blur, which not every phone can draw.
-        val step = EDGE_GLOW_STEP.toPx()
-        for (i in 0 until EDGE_GLOW_RINGS) {
-            val fade = 1f - i / EDGE_GLOW_RINGS.toFloat()
-            val inset = i * step + step / 2f
-            val r = (corner - inset).coerceAtLeast(0f)
-            drawRoundRect(
-                color = GLOW_COLOUR.copy(alpha = EDGE_GLOW_ALPHA * fade * fade),
-                topLeft = Offset(left + inset, top + inset),
-                size = Size(holeW - 2 * inset, holeH - 2 * inset),
-                cornerRadius = CornerRadius(r, r),
-                style = Stroke(width = step)
-            )
-        }
-
-        // The lamp, its halo and the light it throws.
-        // Across the whole window, short of a margin at each end.
-        val barW = holeW - 2 * LAMP_MARGIN.toPx()
+        // The lamp: centred, half the window's width.
+        val barW = holeW * LAMP_WIDTH
         val barH = LAMP_HEIGHT.toPx()
         val barTop = top + LAMP_GAP.toPx()
         val cx = size.width / 2f
-        val barMid = Offset(cx, barTop + barH / 2f)
-
-        // The light it throws: straight down from the whole bar, fading to nothing.
-        val coneDepth = holeH * CONE_DEPTH
-        val cone = Path().apply {
-            moveTo(cx - barW / 2f, barMid.y)
-            lineTo(cx + barW / 2f, barMid.y)
-            lineTo(cx + barW / 2f, barMid.y + coneDepth)
-            lineTo(cx - barW / 2f, barMid.y + coneDepth)
-            close()
-        }
-        drawPath(
-            cone,
-            Brush.verticalGradient(
-                0f to GLOW_COLOUR.copy(alpha = CONE_ALPHA),
-                1f to Color.Transparent,
-                startY = barMid.y,
-                endY = barMid.y + coneDepth
-            )
-        )
-
-        // The halo: wide and flat, the way light round a bar falls off.
-        val haloR = barW * 0.6f
-        withTransform({ scale(1f, HALO_FLATTEN, pivot = barMid) }) {
-            drawCircle(
-                Brush.radialGradient(
-                    0f to GLOW_COLOUR.copy(alpha = 0.75f),
-                    0.35f to GLOW_COLOUR.copy(alpha = 0.32f),
-                    1f to Color.Transparent,
-                    center = barMid,
-                    radius = haloR
-                ),
-                radius = haloR,
-                center = barMid
-            )
-        }
-
         // The bar: a solid core inside a slightly larger rim, so it reads as lit.
         drawRoundRect(
             color = FRAME_COLOUR,
@@ -386,28 +327,13 @@ private fun Context.findActivity(): Activity? {
 /** Pure white, as bright as the panel goes: a flash, not a tint. */
 private val FRAME_COLOUR = Color.White
 
-/** The light that spills from the frame and the lamp: the same white. */
-private val GLOW_COLOUR = Color.White
-
 /** How round the window's corners are. */
 private val WINDOW_CORNER = 28.dp
 
-/** The glow along the window's edge: how many rings, how wide each, how bright. */
-private const val EDGE_GLOW_RINGS = 14
-private val EDGE_GLOW_STEP = 2.dp
-private const val EDGE_GLOW_ALPHA = 0.55f
-
-/** The lamp: its margin at each end of the window, its thickness, and its gap from the top. */
-private val LAMP_MARGIN = 20.dp
+/** The lamp: its share of the window's width, its thickness, and its gap from the top. */
+private const val LAMP_WIDTH = 0.5f
 private val LAMP_HEIGHT = 9.dp
 private val LAMP_GAP = 8.dp
-
-/** How much flatter than round the lamp's halo is. */
-private const val HALO_FLATTEN = 0.32f
-
-/** The cone of light under the lamp: how far down it reaches, and how bright it starts. */
-private const val CONE_DEPTH = 0.45f
-private const val CONE_ALPHA = 0.16f
 
 /** Below this the switch is offered. */
 private const val DARK_BELOW_LUX = 15f
