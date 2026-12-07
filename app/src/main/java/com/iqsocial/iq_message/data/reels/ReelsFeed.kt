@@ -33,11 +33,11 @@ object ReelsFeed {
     private var fetchedAt = 0L
 
     /**
-     * The first page, again.
+     * The first page, again - which is a new shuffle of the feed.
      *
      * Skipped when the list is recent: coming back to the chat list from a chat
-     * would otherwise reload the feed every time, and reorder it under somebody
-     * who was about to tap the reel they had been looking at.
+     * would otherwise reload the feed every time, and swap it under somebody who
+     * was about to tap the reel they had been looking at.
      */
     suspend fun refresh(token: String?, force: Boolean = false) {
         if (token.isNullOrBlank() || loading) return
@@ -67,8 +67,8 @@ object ReelsFeed {
     /**
      * The next page, appended.
      *
-     * De-duplicated by id, as the API asks: the feed moves while it is read - a
-     * contact posts, somebody new follows - and a reel can turn up on two pages.
+     * De-duplicated by id, as the API asks: a few reels share one, and the strip
+     * is keyed by it.
      */
     suspend fun loadMore(token: String?) {
         if (token.isNullOrBlank() || loading || ended) return

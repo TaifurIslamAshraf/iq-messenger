@@ -30,7 +30,7 @@ data class Reel(
     val createdAt: Long,
     /** Who posted it. Never a phone number. */
     val person: ChatPerson?,
-    /** `contacts`, `follows` or `everyone`: which part of the feed it came from. */
+    /** `contacts`, `follows` or `everyone`: how close the poster is. Not the feed's order. */
     val section: String
 ) {
     companion object {
@@ -62,8 +62,8 @@ data class ReelPage(
 )
 
 /**
- * `GET /v1/reels`: the people you know first, then the people you follow or who
- * follow you, then everyone else - newest first inside each.
+ * `GET /v1/reels`: everyone's reels in random order. Each first page is a new
+ * shuffle, and its cursor carries that shuffle on through the pages after it.
  */
 object ReelsApi {
 

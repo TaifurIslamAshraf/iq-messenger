@@ -68,6 +68,7 @@ import com.iqsocial.iq_message.data.Person
 import com.iqsocial.iq_message.data.auth.SessionStore
 import com.iqsocial.iq_message.data.chat.ChatRepository
 import com.iqsocial.iq_message.data.profile.PresenceRepository
+import com.iqsocial.iq_message.data.reels.ReelsFeed
 import com.iqsocial.iq_message.data.remote.ChatSocket
 import com.iqsocial.iq_message.data.remote.ApiResult
 import com.iqsocial.iq_message.data.remote.ChatConversation
@@ -117,6 +118,13 @@ fun ChatsScreen(
     val context = LocalContext.current
     val session = remember { SessionStore(context) }
     val token = session.token
+
+    // Refresh asked for by hand: the chats again, and a new shuffle of the reels.
+    // Not from the effect below, which also runs on every return to this screen.
+    val askAgain: () -> Unit = {
+        refresh = !refresh
+        scope.launch { ReelsFeed.refresh(token, force = true) }
+    }
 
     // `loaded` is a key, not just a flag read elsewhere: that is what makes
     // `invalidate()` mean anything from here. A message arriving in the background
@@ -225,7 +233,7 @@ fun ChatsScreen(
                             text = { Text("Refresh") },
                             onClick = {
                                 menuOpen = false
-                                refresh = !refresh
+                                askAgain()
                             }
                         )
                     }
@@ -233,7 +241,7 @@ fun ChatsScreen(
             }
             PullToRefreshBox(
                 isRefreshing = ChatRepository.loading,
-                onRefresh = { refresh = !refresh },
+                onRefresh = askAgain,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
