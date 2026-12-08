@@ -41,12 +41,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
-    <!-- For the floating heads. An overlay window does not keep a process alive -
-         Android kills it as "empty" the moment the last activity goes, and the heads
-         die with it - so while one is on screen the app has to declare itself.
-         `specialUse` because none of the other types describe a window the person
-         asked for. -->
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- FOREGROUND_SERVICE_SPECIAL_USE was here, for HeadsService (floating chat
+         heads). Removed while the heads are off (ChatHeads.ENABLED = false), so the
+         app does not need a Play Console special-use declaration. Put it back if
+         the heads are turned on, or the service cannot become foreground. -->
 
     <!-- Needed to see a Bluetooth headset at all from Android 12. Without it the
          device list simply comes back without it, so a call would route to the
