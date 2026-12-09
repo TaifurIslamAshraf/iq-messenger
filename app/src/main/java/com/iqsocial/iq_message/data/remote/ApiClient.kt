@@ -72,7 +72,9 @@ sealed interface ApiResult<out T> {
          * only gets the sentence has to ask the server a second question to say
          * anything exact. Null for the ordinary failure that carries nothing.
          */
-        val payload: org.json.JSONObject? = null
+        val payload: org.json.JSONObject? = null,
+        /** The HTTP status, or 0 when the request never got one. */
+        val code: Int = 0
     ) : ApiResult<Nothing>
 }
 
@@ -169,7 +171,8 @@ object ApiClient {
             if (text.isBlank()) {
                 return@withContext ApiResult.Failure(
                     message = "Server returned an empty response ($code)",
-                    notImplemented = code == 404
+                    notImplemented = code == 404,
+                    code = code
                 )
             }
 
@@ -179,7 +182,8 @@ object ApiClient {
                 return@withContext ApiResult.Failure(
                     message = if (code == 404) "That endpoint does not exist yet"
                     else "Unexpected response from server",
-                    notImplemented = code == 404
+                    notImplemented = code == 404,
+                    code = code
                 )
             }
 
@@ -217,7 +221,8 @@ object ApiClient {
                 ApiResult.Failure(
                     detail ?: msg,
                     notImplemented = missing,
-                    payload = json.optJSONObject("responseObject")
+                    payload = json.optJSONObject("responseObject"),
+                    code = code
                 )
             }
         } catch (e: java.net.SocketTimeoutException) {

@@ -690,9 +690,17 @@ fun ChatScreen(
                         ChatMessages.store(context, it)
                         ChatRepository.invalidate()
                     }
-                    askingFor = null
                 }
-                is ApiResult.Failure -> askError = r.message.ifBlank { "Couldn't send the request." }
+                is ApiResult.Failure -> {
+                    // 409: they had already allowed calls and this screen hadn't heard yet.
+                    val video = askingFor
+                    if (r.code == 409 && video != null) {
+                        askingFor = null
+                        if (video) onVideoCall(person.id) else onAudioCall(person.id)
+                    } else {
+                        askError = r.message.ifBlank { "Couldn't send the request." }
+                    }
+                }
             }
             askBusy = false
         }
@@ -715,14 +723,21 @@ fun ChatScreen(
         }
     }
 
-    /** Every way of calling from this screen comes through here. */
+    /**
+     * Every way of calling from this screen comes through here. Without permission
+     * the press asks for it instead: a request in the chat that they Allow or say
+     * Not now to. One still waiting is not sent again.
+     */
     fun placeCall(video: Boolean) {
         if (access.canCall) {
+            askingFor = null
             if (video) onVideoCall(person.id) else onAudioCall(person.id)
-        } else {
-            askError = null
-            askingFor = video
+            return
         }
+        askError = null
+        askingFor = video
+        val waiting = access.callRequest?.let { it.outgoing && it.pending } == true
+        if (access.canSend && !waiting) askToCall()
     }
 
     /** A page of older messages is on its way. */
@@ -1491,8 +1506,8 @@ fun ChatScreen(
             ChatTopBar(
                 person = person,
                 onBack = onBack,
-                onAudioCall = { onAudioCall(person.id) },
-                onVideoCall = { onVideoCall(person.id) },
+                onAudioCall = { placeCall(video = false) },
+                onVideoCall = { placeCall(video = true) },
                 onSearch = {
                     val open = onOpenSearch
                     if (open != null) open(person.name) else searchOpen = true
@@ -1974,8 +1989,8 @@ fun ChatScreen(
             conversationId = conversationId,
             muted = remote?.muted == true,
             token = token,
-            onAudioCall = { onAudioCall(person.id) },
-            onVideoCall = { onVideoCall(person.id) },
+            onAudioCall = { placeCall(video = false) },
+            onVideoCall = { placeCall(video = true) },
             onSearch = {
                 val open = onOpenSearch
                 if (open != null) {
@@ -2028,6 +2043,7 @@ fun ChatScreen(
             busy = askBusy,
             error = askError,
             onAsk = ::askToCall,
+            onCall = { placeCall(video) },
             onDismiss = { askingFor = null }
         )
     }

@@ -5,12 +5,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.iqsocial.iq_message.data.auth.SessionStore
+import com.iqsocial.iq_message.data.chat.ChatMessages
+import com.iqsocial.iq_message.data.chat.ChatRepository
 import com.iqsocial.iq_message.data.remote.ApiResult
 import com.iqsocial.iq_message.data.remote.CallSession
 import com.iqsocial.iq_message.data.remote.CallStatus
 import com.iqsocial.iq_message.data.remote.CallType
 import com.iqsocial.iq_message.data.remote.CallsApi
 import com.iqsocial.iq_message.data.remote.ChatCall
+import com.iqsocial.iq_message.data.remote.ConversationsApi
+import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -70,10 +74,31 @@ object CallCenter {
                 is ApiResult.Success -> adopt(context, r.data, type)
                 is ApiResult.Failure -> {
                     Ringback.stop()
-                    error = r.message
+                    error = if (r.code == 403) askInstead(context, token, peerId) ?: r.message else r.message
                     busy = false
                 }
             }
+        }
+    }
+
+    /**
+     * A call the person hasn't allowed becomes a request to allow it: a message in
+     * their chat with Allow / Not now. Returns what to tell the caller, or null when
+     * the request could not be made and the server's refusal should stand.
+     */
+    private suspend fun askInstead(context: Context, token: String, peerId: String): String? {
+        val chat = (ConversationsApi.open(token, peerId) as? ApiResult.Success)?.data ?: return null
+        val first = chat.peer?.fullname?.substringBefore(" ")?.ifBlank { null } ?: "This person"
+        return when (val r = ConversationsApi.askToCall(token, chat.id, UUID.randomUUID().toString())) {
+            is ApiResult.Success -> {
+                r.data.message?.let {
+                    ChatMessages.store(context, it)
+                    ChatRepository.invalidate()
+                }
+                "$first hasn't allowed calls from you yet. We've asked them in your chat, " +
+                    "and you can call as soon as they allow it."
+            }
+            is ApiResult.Failure -> r.message
         }
     }
 
