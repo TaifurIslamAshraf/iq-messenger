@@ -63,6 +63,9 @@ object ChatSocket {
             val conversationId: String,
             val access: ConversationAccess
         ) : Event
+
+        /** A whole chat was deleted for everyone: its messages up to [clearedSeq] go. */
+        data class Cleared(val conversationId: String, val clearedSeq: Int) : Event
     }
 
     private val _events = MutableSharedFlow<Event>(extraBufferCapacity = 64)
@@ -129,6 +132,13 @@ object ChatSocket {
                 _events.tryEmit(
                     Event.AccessChanged(id, ConversationAccess.from(json.optJSONObject("access")))
                 )
+            }
+
+            on("conversation:cleared") { args ->
+                val json = args.firstObject() ?: return@on
+                val id = json.string("conversation_id")
+                if (id.isBlank()) return@on
+                _events.tryEmit(Event.Cleared(id, json.optInt("cleared_seq")))
             }
 
             // Calls go straight to the centre rather than out as events. They are not

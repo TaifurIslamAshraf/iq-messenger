@@ -115,7 +115,12 @@ data class ConversationAccess(
     /** This account lets them message freely: the 'Allow messages' switch. */
     val peerCanSend: Boolean = true,
     /** The latest request to be allowed to call, either way; null once calls are allowed. */
-    val callRequest: CallRequest? = null
+    val callRequest: CallRequest? = null,
+    /**
+     * This account blocked them. Never true on the other side: the person blocked
+     * is not told, and their messages simply never arrive here.
+     */
+    val blocked: Boolean = false
 ) {
     companion object {
         val OPEN = ConversationAccess(
@@ -133,7 +138,8 @@ data class ConversationAccess(
                 canCall = json.optBoolean("can_call", true),
                 peerCanCall = json.optBoolean("peer_can_call", true),
                 peerCanSend = json.optBoolean("peer_can_send", true),
-                callRequest = json.optJSONObject("call_request")?.let(CallRequest::from)
+                callRequest = json.optJSONObject("call_request")?.let(CallRequest::from),
+                blocked = json.optBoolean("blocked", false)
             )
         }
     }
@@ -185,6 +191,12 @@ data class ChatConversation(
     /** Message request and call permissions, as this account sees them. */
     val access: ConversationAccess = ConversationAccess.OPEN,
     /**
+     * Messages up to here were deleted for this account - by "delete for me" on any
+     * of its phones, or the whole chat deleted for everyone. Copies kept on this
+     * phone up to it are dropped.
+     */
+    val clearedSeq: Int = 0,
+    /**
      * The row as the API sends it, kept so the stored copy and the received copy
      * are the same thing - read back by this same parser rather than a second one.
      */
@@ -210,6 +222,7 @@ data class ChatConversation(
             mutedUntil = json.optLong("muted_until"),
             createdAt = json.optLong("created_at"),
             access = ConversationAccess.from(json.optJSONObject("access")),
+            clearedSeq = json.optInt("cleared_seq"),
             raw = json.toString()
         )
     }

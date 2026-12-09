@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.compose.ui.graphics.asAndroidBitmap
 import com.iqsocial.iq_message.R
 import com.iqsocial.iq_message.data.auth.SessionStore
+import com.iqsocial.iq_message.data.chat.ChatMessages
 import com.iqsocial.iq_message.data.chat.ChatRepository
 import com.iqsocial.iq_message.data.chat.OpenChat
 import com.iqsocial.iq_message.data.media.RemoteImage
@@ -72,6 +73,12 @@ object SocketAlerts {
                 // A request answered on another device, or one that has just arrived:
                 // the list's rows say which, so they are read again.
                 if (event is ChatSocket.Event.AccessChanged) {
+                    ChatRepository.invalidate()
+                }
+                // The other person deleted the whole chat for everyone, or this
+                // account did on another phone: the copies here go too.
+                if (event is ChatSocket.Event.Cleared) {
+                    runCatching { ChatMessages.forgetUpTo(app, event.conversationId, event.clearedSeq) }
                     ChatRepository.invalidate()
                 }
             }

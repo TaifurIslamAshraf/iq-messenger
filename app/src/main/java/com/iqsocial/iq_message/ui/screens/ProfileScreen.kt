@@ -150,6 +150,9 @@ fun ProfileScreen(
         if (!SettingsRepository.loaded) SettingsRepository.load(session.token)
     }
 
+    var blockedOpen by remember { mutableStateOf(false) }
+    if (blockedOpen) BlockedPeopleSheet(token = session.token, onDismiss = { blockedOpen = false })
+
     /**
      * Android's own photo picker: no storage permission, and the reader chooses
      * which single picture this app may see rather than granting it the gallery.
@@ -328,6 +331,15 @@ fun ProfileScreen(
                         title = "Refer & Earn",
                         subtitle = "Invite friends and earn stars",
                         onClick = onReferrals
+                    ) { Icon(IqIcons.ChevronRight, null, Modifier.size(d.icon), tint = InkFaint) }
+
+                    SettingDivider()
+                    SettingRow(
+                        icon = IqIcons.ShieldOutline,
+                        iconTint = CrimsonTint,
+                        title = "Blocked people",
+                        subtitle = "People you blocked in IQ Message",
+                        onClick = { blockedOpen = true }
                     ) { Icon(IqIcons.ChevronRight, null, Modifier.size(d.icon), tint = InkFaint) }
 
                     // 'Who can message', hidden for now: the messenger does not enforce

@@ -120,6 +120,15 @@ object ChatMessages {
         dao.messageByServerId(serverId)?.let { dao.dropMessage(it.clientId) }
     }
 
+    /**
+     * Takes a conversation's messages up to [seq] off this phone: they were deleted
+     * for this account, here or on another of its phones, or for everyone.
+     */
+    suspend fun forgetUpTo(context: Context, conversationId: String, seq: Int) {
+        if (seq <= 0) return
+        ChatStore.of(context).chats().dropUpTo(conversationId, seq)
+    }
+
     /** Anything left mid-send when the app stopped is put back in the queue. */
     suspend fun recoverInterrupted(context: Context) {
         ChatStore.of(context).chats().requeueInterrupted()
