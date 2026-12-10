@@ -1390,9 +1390,9 @@ private fun PermissionSwitch(
 /**
  * What pressing call says when this person has not allowed calls yet.
  *
- * It offers to ask rather than failing quietly, and says where the ask stands
- * once it is made: sent and waiting, or answered "Not now" - which, unlike a
- * message request, the person asking is told.
+ * The press has already asked them - a request in the chat that they Allow or
+ * say Not now to - so this says where that stands: sending, sent and waiting,
+ * failed, or allowed, which turns it into a Call button.
  */
 @Composable
 fun CallPermissionDialog(
@@ -1402,11 +1402,16 @@ fun CallPermissionDialog(
     busy: Boolean,
     error: String?,
     onAsk: () -> Unit,
+    onCall: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val first = name.substringBefore(" ").ifBlank { name }
     val asked = access.callRequest?.takeIf { it.outgoing }
-    val (title, body, askLabel) = when {
+    val kind = if (video) "video call" else "call"
+    val (title, body, action) = when {
+        access.canCall -> Triple("$first allowed calls", "You can $kind them now.", "Call")
+        busy -> Triple("Asking $first", "Sending your request to $first.", null)
+        error != null -> Triple("Couldn't ask $first", error, "Try again")
         !access.canSend -> Triple(
             "Can't ask yet",
             "You can ask $first to allow calls once they accept your message request.",
@@ -1414,13 +1419,14 @@ fun CallPermissionDialog(
         )
         asked?.pending == true -> Triple(
             "Request sent",
-            "Waiting for $first to allow calls. You'll be able to call as soon as they do.",
+            "$first hasn't allowed calls yet, so we've asked them in this chat. " +
+                "You can $kind them as soon as they allow it.",
             null
         )
         asked != null -> Triple("$first said not now", "You can ask again.", "Ask again")
         else -> Triple(
             "$first hasn't allowed calls",
-            "Ask $first to let you ${if (video) "video call" else "call"} them? They'll get your request in this chat.",
+            "Ask $first to let you $kind them? They'll get your request in this chat.",
             "Ask"
         )
     }
@@ -1428,33 +1434,21 @@ fun CallPermissionDialog(
         onDismissRequest = onDismiss,
         containerColor = Paper,
         title = { Text(title, color = Ink) },
-        text = {
-            Column {
-                Text(body, color = InkMuted)
-                if (error != null) {
-                    Spacer(Modifier.height(IqTheme.dimens.gapSm))
-                    Text(error, color = Crimson, style = MaterialTheme.typography.bodySmall)
-                }
-            }
-        },
+        text = { Text(body, color = if (error != null && !access.canCall && !busy) Crimson else InkMuted) },
         confirmButton = {
-            if (askLabel != null) {
-                TextButton(onClick = onAsk, enabled = !busy) {
-                    if (busy) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(IqTheme.dimens.iconSm),
-                            color = Crimson,
-                            strokeWidth = IqTheme.dimens.scaled(2)
-                        )
-                    } else {
-                        Text(askLabel, color = Crimson)
-                    }
+            when {
+                busy -> CircularProgressIndicator(
+                    modifier = Modifier.size(IqTheme.dimens.iconSm),
+                    color = Crimson,
+                    strokeWidth = IqTheme.dimens.scaled(2)
+                )
+                action != null -> TextButton(onClick = if (access.canCall) onCall else onAsk) {
+                    Text(action, color = Crimson)
                 }
-            } else {
-                TextButton(onClick = onDismiss) { Text("OK", color = Crimson) }
+                else -> TextButton(onClick = onDismiss) { Text("OK", color = Crimson) }
             }
         },
-        dismissButton = if (askLabel != null) {
+        dismissButton = if (action != null && !busy) {
             { TextButton(onClick = onDismiss) { Text("Cancel", color = InkMuted) } }
         } else {
             null
