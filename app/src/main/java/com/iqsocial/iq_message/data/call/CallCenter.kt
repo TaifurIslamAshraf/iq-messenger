@@ -49,6 +49,52 @@ object CallCenter {
     var error by mutableStateOf<String?>(null)
         private set
 
+    /**
+     * The id of an incoming call that has been answered here, from the moment the
+     * answer is pressed.
+     *
+     * The server's answer takes a round trip, and until it lands the call still says
+     * "ringing" - which put the ringing screen, Accept and Decline and all, in front
+     * of somebody who had just pressed Answer on the notification. With this the call
+     * screen comes up at once and says "Connecting" instead.
+     */
+    var answering by mutableStateOf<String?>(null)
+        private set
+
+    /** The call this device is actually in - placed here or answered here. */
+    private var joinedId by mutableStateOf<String?>(null)
+
+    /** The call this phone was last told to ring for; see [ringing]. */
+    private var rungId by mutableStateOf<String?>(null)
+
+    /** This account's uid, to find itself among a group call's participants. */
+    private var me = ""
+
+    /**
+     * Whether the call is ringing for **this** person, whatever the call as a whole
+     * is doing.
+     *
+     * The two differ in a group. Somebody added to a call already running is sent
+     * one whose status is `ongoing` - it is, for everyone else - and the screens,
+     * which asked only whether the call was `ringing`, skipped the question and
+     * showed them a call in progress they had never answered. The same happened to
+     * everyone still ringing the moment the first person picked up.
+     */
+    val ringingHere: Boolean
+        get() {
+            val live = call ?: return false
+            if (!live.isIncoming || !live.isLive) return false
+            if (answering == live.id || joinedId == live.id) return false
+            if (live.status == CallStatus.RINGING) return true
+            if (!live.isGroup && rungId != live.id) return false
+            // Their own place in it decides. Not listed - a server that left the
+            // list out - means nothing says they answered, so it still rings.
+            return myState(live)?.let { it == "ringing" } ?: true
+        }
+
+    private fun myState(of: ChatCall): String? =
+        of.participants.firstOrNull { it.uid == me }?.state
+
     private var ringTimer: Job? = null
 
     /* -- starting ----------------------------------------------------------- */
@@ -118,6 +164,7 @@ object CallCenter {
      */
     fun ringing(incoming: ChatCall, context: Context? = null) {
         if (incoming.id == call?.id || incoming.id == waiting?.id) return
+        (context ?: ringingContext)?.let { me = SessionStore(it).load()?.uid.orEmpty() }
 
         // Already on one, so this one waits rather than being thrown away.
         //
@@ -130,6 +177,9 @@ object CallCenter {
             armWaitingTimeout(incoming)
             return
         }
+        // Only one that arrived already running needs remembering: that is somebody
+        // adding this person to a call, and the status alone will not say so.
+        rungId = incoming.id.takeIf { incoming.status == CallStatus.ONGOING }
         call = incoming
 
         // The notification still goes up either way - it is how the call is reached
@@ -158,12 +208,21 @@ object CallCenter {
         if (busy) return
         val token = SessionStore(context).token ?: return
         busy = true
+        answering = current.id
+        // The ringing notice goes now too: it has been answered, and a heads-up with
+        // Answer on it still ringing over the call screen invites a second press.
+        RingingNotification.hide(context)
         scope.launch {
             when (val r = CallsApi.accept(token, current.id, current)) {
                 is ApiResult.Success -> adopt(context, r.data, current.type)
                 is ApiResult.Failure -> {
                     error = r.message
                     busy = false
+                    // Back to the ringing screen, where it can be tried again.
+                    answering = null
+                    if (call?.id == current.id) {
+                        RingingNotification.show(context, current, silent = true)
+                    }
                 }
             }
         }
@@ -256,6 +315,7 @@ object CallCenter {
         end(context)
         // The call object is already in hand from the push, so this goes straight to
         // accepting rather than asking for it again.
+        rungId = next.id.takeIf { next.status == CallStatus.ONGOING }
         call = next
         accept(context)
     }
@@ -277,7 +337,7 @@ object CallCenter {
     /** A waiting call stops waiting when its own ringing time is up. */
     private fun armWaitingTimeout(target: ChatCall) {
         waitingTimer?.cancel()
-        val until = target.ringExpiresAt
+        val until = ringUntil(target)
         if (until <= 0L) return
         waitingTimer = scope.launch {
             val wait = until - System.currentTimeMillis()
@@ -300,12 +360,20 @@ object CallCenter {
         // where the status actually changes - stopping it only in `finish` would
         // leave it ringing underneath a connected call.
         heard(null, merged)
-        if (merged.status == CallStatus.ENDED) finish()
+        // Over - or over for this person while it rang: turned down or picked up on
+        // another of their devices, or rung out. The others carry on without this
+        // phone, which has nothing left to ring for.
+        if (merged.status == CallStatus.ENDED || ringGone(merged)) finish()
     }
+
+    private fun ringGone(live: ChatCall): Boolean =
+        live.isIncoming && answering != live.id && joinedId != live.id &&
+            myState(live) in RING_OVER
 
     /* -- the machinery ------------------------------------------------------- */
 
     private fun adopt(context: Context, session: CallSession, type: CallType) {
+        joinedId = session.call.id
         call = session.call
         busy = false
         RingingNotification.hide(context)
@@ -409,13 +477,31 @@ object CallCenter {
      */
     private fun armRingTimeout(target: ChatCall) {
         ringTimer?.cancel()
-        val until = target.ringExpiresAt
+        val until = ringUntil(target)
         if (until <= 0L) return
         ringTimer = scope.launch {
             val wait = until - System.currentTimeMillis()
             if (wait > 0) delay(wait)
-            if (call?.id == target.id && call?.status == CallStatus.RINGING) finish()
+            if (call?.id == target.id &&
+                (call?.status == CallStatus.RINGING || ringingHere)
+            ) finish()
         }
+    }
+
+    /**
+     * When [target] stops ringing here.
+     *
+     * The call's own deadline, while the call itself is ringing. For somebody added
+     * to one already running that deadline passed when the first person was rung, so
+     * theirs is the one on their own place in the list - or, where the server sends
+     * none, the length of an ordinary ring from now.
+     */
+    private fun ringUntil(target: ChatCall): Long {
+        if (target.status != CallStatus.ONGOING) return target.ringExpiresAt
+        val now = System.currentTimeMillis()
+        val mine = target.participants.firstOrNull { it.uid == me }?.ringExpiresAt ?: 0L
+        return listOf(mine, target.ringExpiresAt).firstOrNull { it > now }
+            ?: (now + INVITE_RING_MS)
     }
 
     private fun finish(context: Context? = null) {
@@ -428,6 +514,9 @@ object CallCenter {
         unconfirmed = null
         call = null
         busy = false
+        answering = null
+        joinedId = null
+        rungId = null
         CallEngine.disconnect()
         // Before anything else can go wrong: a proximity lock left held is a phone
         // whose screen never comes back on.
@@ -522,4 +611,10 @@ object CallCenter {
      * call is answered.
      */
     private const val UNCONFIRMED_MS = 4_000L
+
+    /** How long an invitation into a running call rings when the server sets no end. */
+    private const val INVITE_RING_MS = 45_000L
+
+    /** A participant's states that mean their phone should no longer be ringing. */
+    private val RING_OVER = setOf("joined", "left", "declined", "missed", "busy")
 }

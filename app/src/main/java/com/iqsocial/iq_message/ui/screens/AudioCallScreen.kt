@@ -58,6 +58,7 @@ import com.iqsocial.iq_message.data.call.CallAudio
 import com.iqsocial.iq_message.data.profile.SettingsRepository
 import com.iqsocial.iq_message.data.call.CallCenter
 import com.iqsocial.iq_message.data.call.CallEngine
+import com.iqsocial.iq_message.data.profile.MeRepository
 import com.iqsocial.iq_message.ui.components.Avatar
 import com.iqsocial.iq_message.ui.components.CircleIconButton
 import com.iqsocial.iq_message.ui.components.EdgeCutShape
@@ -193,6 +194,30 @@ fun AudioCallScreen(
                 }
             }
 
+            val feeds = CallEngine.remoteFeeds
+            if (feeds.size > 1) {
+                // A group: everyone as a 9:16 tile, you among them - a voice call
+                // has no floating self-view to put you in instead. One caller's
+                // big face would say the call was with them alone.
+                GroupCallLine(seconds, standing, Modifier.padding(horizontal = d.gutter))
+                val profile = MeRepository.profile
+                val me = remember(profile) {
+                    Person(
+                        id = profile?.uid.orEmpty().ifBlank { "me" },
+                        name = profile?.fullname.orEmpty().ifBlank { "You" },
+                        handle = "",
+                        photo = profile?.profilePicture.orEmpty()
+                    )
+                }
+                CallGrid(
+                    feeds = feeds,
+                    me = me,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = d.gutter, vertical = d.gapSm)
+                )
+            } else {
             Spacer(Modifier.weight(0.5f))
 
             /* -- caller ---------------------------------------------------- */
@@ -241,6 +266,7 @@ fun AudioCallScreen(
             if (SPONSORED_CARD_SHOWN) SponsoredCard(Modifier.padding(horizontal = d.gutter))
 
             Spacer(Modifier.weight(1f))
+            }
 
             /*
              * The end-call button straddles the panel's top edge, so the panel is
@@ -363,6 +389,30 @@ fun AudioCallScreen(
             },
             onAdd = { uids -> CallCenter.invite(context, uids) },
             onDismiss = { adding = false }
+        )
+    }
+}
+
+/**
+ * A group call's one line of status, over the grid: where it stands, and for how
+ * long. The names are on the tiles, so it does not repeat them.
+ */
+@Composable
+private fun GroupCallLine(seconds: Int, standing: CallStanding, modifier: Modifier = Modifier) {
+    val d = IqTheme.dimens
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            Modifier
+                .size(d.scaled(9))
+                .clip(CircleShape)
+                .background(if (standing.connected) OnlineGreen else Color.White.copy(alpha = 0.45f))
+        )
+        Spacer(Modifier.width(d.gapSm))
+        Text(
+            if (seconds > 0) standing.label + " · " + formatDuration(seconds) else standing.label,
+            style = MaterialTheme.typography.titleSmall,
+            color = Color.White.copy(alpha = 0.8f),
+            maxLines = 1
         )
     }
 }

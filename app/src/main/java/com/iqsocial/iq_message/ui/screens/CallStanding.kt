@@ -97,7 +97,13 @@ fun standingOf(
     // anything or made a sound is not in the API, so "Ringing" would be this screen
     // claiming something it has not been told.
     call.status == CallStatus.RINGING -> CallStanding(
-        if (call.isIncoming) "Incoming call" else "Calling",
+        when {
+            // Answered here, and the server has not said so yet.
+            call.isIncoming && com.iqsocial.iq_message.data.call.CallCenter.answering == call.id ->
+                "Connecting"
+            call.isIncoming -> "Incoming call"
+            else -> "Calling"
+        },
         connected = false
     )
 

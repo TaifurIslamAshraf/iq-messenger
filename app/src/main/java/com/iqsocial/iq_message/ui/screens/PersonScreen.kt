@@ -1,5 +1,6 @@
 package com.iqsocial.iq_message.ui.screens
 
+import com.iqsocial.iq_message.data.remote.ChatMessage
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.runtime.mutableIntStateOf
@@ -96,7 +97,15 @@ fun PersonScreen(
     knownPhoto: String = "",
     onBack: () -> Unit,
     onAudioCall: (String) -> Unit = {},
-    onVideoCall: (String) -> Unit = {}
+    onVideoCall: (String) -> Unit = {},
+    /**
+     * The conversation with this person, when the profile was opened from it.
+     * Its media, documents and links are shown here as tabs; without it - a profile
+     * opened from anywhere else - the section is left out.
+     */
+    conversationId: String? = null,
+    /** An item in the shared tabs was tapped: go to it in the chat. */
+    onOpenShared: (ChatMessage) -> Unit = {}
 ) {
     SystemBarIcons(darkIcons = false)
     val d = IqTheme.dimens
@@ -226,6 +235,26 @@ fun PersonScreen(
                     profile == null -> {
                         Spacer(Modifier.height(d.gapLg))
                         ProfileSkeleton()
+                    }
+                }
+
+                // What the two of you have sent each other, as tabs: media,
+                // documents, links. It used to be its own screen behind the
+                // chat's menu; it belongs with the person.
+                if (!conversationId.isNullOrBlank()) {
+                    Spacer(Modifier.height(d.gapLg))
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(d.radiusXl))
+                            .background(Paper)
+                            .padding(top = d.gapSm)
+                    ) {
+                        // No heading: the media / documents / links tabs say what it is.
+                        SharedMediaSection(
+                            conversationId = conversationId,
+                            onPick = onOpenShared
+                        )
                     }
                 }
 

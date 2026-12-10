@@ -76,7 +76,7 @@ object RingingNotification {
                 NotificationCompat.CallStyle.forIncomingCall(
                     caller,
                     action(app, NotificationActions.ACTION_DECLINE, call.id),
-                    action(app, NotificationActions.ACTION_ANSWER, call.id)
+                    answer(app, call.id)
                 )
             )
             .setCategory(NotificationCompat.CATEGORY_CALL)
@@ -146,6 +146,31 @@ object RingingNotification {
             context,
             (what + callId).hashCode(),
             intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    /**
+     * The Answer button: the app itself, told to answer as it opens.
+     *
+     * An activity, not a broadcast. It used to go through [NotificationActions],
+     * which then started the app - a "trampoline", and Android 12 and up refuses an
+     * activity start from a receiver behind a notification. Opened directly, the
+     * press answers at once and lands on the call screen, while a press anywhere
+     * else on the notification still opens the ringing screen through
+     * [answerScreen].
+     */
+    private fun answer(context: Context, callId: String): PendingIntent {
+        val open = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            action = NotificationActions.ACTION_ANSWER
+            putExtra(NotificationActions.EXTRA_ANSWER, true)
+            putExtra(NotificationActions.EXTRA_CALL, callId)
+        }
+        return PendingIntent.getActivity(
+            context,
+            ANSWER_ACTION_REQUEST,
+            open,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
     }
@@ -231,6 +256,7 @@ object RingingNotification {
     private const val DEFAULT_RING_MS = 60_000L
 
     private const val ANSWER_REQUEST = 7302
+    private const val ANSWER_ACTION_REQUEST = 7303
     /**
      * Version two of the channel, because the ring changed.
      *

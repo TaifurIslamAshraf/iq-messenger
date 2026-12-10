@@ -480,6 +480,31 @@ fun SharedMediaScreen(
 }
 
 /**
+ * Shared media, documents and links as tabs, for a page that already scrolls.
+ *
+ * The person's profile is one long scrolling page, and a lazy list inside a
+ * scrolling page has no height to measure against - so this draws the same tabs
+ * and items as plain rows, and pages with a "Show more" button rather than on
+ * reaching the end.
+ */
+@Composable
+fun SharedMediaSection(
+    conversationId: String,
+    onPick: (ChatMessage) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val token = remember { SessionStore(context).token }
+    SharedBrowser(
+        token = token,
+        conversationId = conversationId,
+        onPick = onPick,
+        modifier = modifier,
+        inScroll = true
+    )
+}
+
+/**
  * The tabs and the list behind both the sheet and the screen.
  *
  * Three things here were once quietly broken, and all three looked the same from
@@ -495,9 +520,12 @@ private fun SharedBrowser(
     token: String?,
     conversationId: String,
     onPick: (ChatMessage) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    /** Drawn inside a page that scrolls: plain rows, and a button for the next page. */
+    inScroll: Boolean = false
 ) {
     val d = IqTheme.dimens
+    val scope = rememberCoroutineScope()
     var kind by remember(conversationId) { mutableStateOf(MessagesApi.Shared.MEDIA) }
     // Each tab's list, kept once fetched: going back to a tab shows what it had
     // rather than fetching it all again behind a skeleton.
@@ -569,7 +597,8 @@ private fun SharedBrowser(
                         .clip(RoundedCornerShape(d.radiusSm))
                         .background(if (on) CrimsonTint else Color.Transparent)
                         .clickable { kind = option }
-                        .padding(horizontal = d.gapMd, vertical = d.gapXs)
+                        // Taller on the profile, where they are the section's only heading.
+                        .padding(horizontal = d.gapMd, vertical = if (inScroll) d.gapSm else d.gapXs)
                 )
             }
         }
@@ -618,6 +647,58 @@ private fun SharedBrowser(
                     color = InkMuted,
                     textAlign = TextAlign.Center
                 )
+            }
+
+            // Inside a scrolling page: the same tiles and rows, drawn plainly.
+            inScroll -> Column(Modifier.fillMaxWidth()) {
+                if (kind == MessagesApi.Shared.MEDIA) {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(d.gapXs),
+                        verticalArrangement = Arrangement.spacedBy(d.gapXs)
+                    ) {
+                        items.chunked(MEDIA_COLUMNS).forEach { line ->
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(d.gapXs)
+                            ) {
+                                line.forEach { m ->
+                                    Box(Modifier.weight(1f)) {
+                                        SharedTile(m, onClick = { onPick(m) })
+                                    }
+                                }
+                                repeat(MEDIA_COLUMNS - line.size) {
+                                    Spacer(Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    items.forEach { m ->
+                        SharedRow(m, onClick = { onPick(m) })
+                        HairlineDivider()
+                    }
+                }
+                if (next != null) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = d.gapSm),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            if (loadingMore) "Loading…" else "Show more",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = Crimson,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(d.radiusSm))
+                                .clickable(enabled = !loadingMore) { scope.launch { loadMore() } }
+                                .padding(horizontal = d.gapMd, vertical = d.gapXs)
+                        )
+                    }
+                }
             }
 
             // Photos and videos are shown, not listed: a grid puts nine on screen

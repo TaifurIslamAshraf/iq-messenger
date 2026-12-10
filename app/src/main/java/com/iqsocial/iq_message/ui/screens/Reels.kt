@@ -42,10 +42,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,7 +73,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
+import com.google.android.gms.ads.nativead.NativeAd
 import com.iqsocial.iq_message.R
+import com.iqsocial.iq_message.data.ads.ReelAds
 import com.iqsocial.iq_message.data.Person
 import com.iqsocial.iq_message.data.auth.SessionStore
 import com.iqsocial.iq_message.data.media.RemoteImage
@@ -289,10 +295,33 @@ fun ReelsScreen(
     val session = remember { ReelSession(context) }
     DisposableEffect(session) { onDispose { session.release() } }
 
-    val pager = rememberPagerState(initialPage = start.coerceIn(0, reels.lastIndex)) {
-        reels.size
+    // The ads between reels: which reel each one follows, and the reel the next one
+    // will follow - counted from the one that was opened, so it is always five reels
+    // watched and then an ad, wherever in the feed the watching began.
+    val ads = remember { ReelAds(context) }
+    DisposableEffect(ads) { onDispose { ads.release() } }
+    val opened = remember { start.coerceIn(0, reels.lastIndex) }
+    val placed = remember { mutableStateMapOf<String, NativeAd>() }
+    var nextAdAfter by remember { mutableIntStateOf(opened + REELS_PER_AD - 1) }
+
+    // What is swiped through. An ad has a page only once it has loaded, so there is
+    // never a blank one waiting for it - and it is only ever put in ahead of where
+    // the reader is, so nothing already on screen moves.
+    val pages by remember {
+        derivedStateOf {
+            buildList<FeedPage> {
+                ReelsFeed.reels.forEachIndexed { index, reel ->
+                    add(FeedPage.Video(index, reel))
+                    placed[reel.id]?.let { add(FeedPage.Sponsored(index, reel.id, it)) }
+                }
+            }
+        }
     }
+
+    val pager = rememberPagerState(initialPage = opened) { pages.size }
     var paused by remember { mutableStateOf(false) }
+    val here = pages.getOrNull(pager.settledPage)
+    val onAd by rememberUpdatedState(here is FeedPage.Sponsored)
 
     // Every reel known to the preload manager, including each page as it arrives.
     LaunchedEffect(reels) { session.sync(reels) }
@@ -300,13 +329,38 @@ fun ReelsScreen(
     // The settled page is the one that plays. Not the current page: that changes
     // the moment a swipe passes halfway, and starting a video for a page that is
     // then let go of and springs back would start and stop it for nothing.
-    LaunchedEffect(pager.settledPage) {
+    LaunchedEffect(here?.key) {
+        val page = here ?: return@LaunchedEffect
         paused = false
-        session.playAt(pager.settledPage, reels)
+        when (page) {
+            is FeedPage.Video -> session.playAt(page.index, reels)
+            // The reel before an ad goes quiet under it.
+            is FeedPage.Sponsored -> session.pause()
+        }
 
         // No thumbnails fetched ahead: the viewer does not show them.
-        val here = pager.settledPage
-        if (here >= reels.size - 4) ReelsFeed.loadMore(token)
+        if (page.index >= reels.size - 4) ReelsFeed.loadMore(token)
+    }
+
+    // The next ad, asked for a few reels before it is due: late enough to be fresh
+    // when it is seen, early enough to be there by then.
+    LaunchedEffect(here?.key) {
+        val at = here?.index ?: return@LaunchedEffect
+        if (at >= nextAdAfter - ASK_AHEAD) ads.load()
+    }
+
+    // And given its place once it arrives, while nothing is moving - a page put in
+    // under a swipe would change what the finger was bringing up. One that comes
+    // late goes after the reel being watched rather than nowhere.
+    LaunchedEffect(here?.key, ads.ready, pager.isScrollInProgress, reels.size) {
+        if (here !is FeedPage.Video || ads.ready == null) return@LaunchedEffect
+        if (pager.isScrollInProgress) return@LaunchedEffect
+        val after = maxOf(nextAdAfter, here.index)
+        val reel = reels.getOrNull(after) ?: return@LaunchedEffect
+        ads.take()?.let {
+            placed[reel.id] = it
+            nextAdAfter = after + REELS_PER_AD
+        }
     }
 
     // Quiet when the app is not on screen, and back where it was when it returns.
@@ -315,7 +369,7 @@ fun ReelsScreen(
         val watch = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> session.pause()
-                Lifecycle.Event.ON_RESUME -> if (!paused) session.resume()
+                Lifecycle.Event.ON_RESUME -> if (!paused && !onAd) session.resume()
                 else -> Unit
             }
         }
@@ -330,24 +384,30 @@ fun ReelsScreen(
     ) {
         VerticalPager(
             state = pager,
-            key = { reels[it].id },
+            key = { pages[it].key },
             // The next page is composed before it is scrolled to - its frame laid
             // out and its thumbnail on it - so the first pixels of a swipe are a
             // picture rather than a page being built.
             beyondViewportPageCount = 1,
             modifier = Modifier.fillMaxSize()
         ) { page ->
+            val shown = pages[page]
+            if (shown !is FeedPage.Video) {
+                if (shown is FeedPage.Sponsored) ReelAdPage(shown.ad)
+                return@VerticalPager
+            }
+            val reel = shown.reel
             val playing = page == pager.settledPage
             ReelPage(
-                reel = reels[page],
+                reel = reel,
                 // The decoder's word once it has spoken for this reel, the
                 // server's until then - never another reel's.
-                ratio = session.ratios[reels[page].id] ?: reels[page].shape,
+                ratio = session.ratios[reel.id] ?: reel.shape,
                 // Every page within reach has a player of its own, prepared and
                 // showing its first frame - so the page slides in with its picture
                 // already on it, and starts the moment it settles.
-                player = session.players[reels[page].id],
-                videoReady = session.ready[reels[page].id] == true,
+                player = session.players[reel.id],
+                videoReady = session.ready[reel.id] == true,
                 paused = playing && paused,
                 onTap = {
                     paused = !paused
@@ -371,6 +431,33 @@ fun ReelsScreen(
         }
     }
 }
+
+/** One page of the viewer: a reel, or an ad between two of them. */
+private sealed interface FeedPage {
+    /** Its reel's place in the feed - for an ad, the reel it follows. */
+    val index: Int
+
+    /** What the pager knows it by, whatever is put in around it. */
+    val key: String
+
+    data class Video(override val index: Int, val reel: Reel) : FeedPage {
+        override val key get() = reel.id
+    }
+
+    data class Sponsored(
+        override val index: Int,
+        val after: String,
+        val ad: NativeAd
+    ) : FeedPage {
+        override val key get() = "ad after $after"
+    }
+}
+
+/** An ad after every this many reels. */
+private const val REELS_PER_AD = 5
+
+/** How many reels before it is due the next ad is asked for. */
+private const val ASK_AHEAD = 3
 
 @OptIn(UnstableApi::class)
 @Composable

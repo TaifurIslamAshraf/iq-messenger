@@ -275,6 +275,12 @@
              Kept: native crash tombstones, because LiveKit and WebRTC run native
              code and their crashes are otherwise a bare signal number; and
              tap/scroll breadcrumbs, which name a control rather than its contents. -->
+        <!-- AdMob's app id, set per build in app/build.gradle.kts: Google's test id
+             for debug builds, the real one from local.properties for release. The
+             SDK refuses to start without it. -->
+        <meta-data
+            android:name="com.google.android.gms.ads.APPLICATION_ID"
+            android:value="${admobAppId}" />
         <meta-data
             android:name="io.sentry.dsn"
             android:value="${sentryDsn}" />

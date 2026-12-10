@@ -52,6 +52,28 @@ val sentryProject = sentrySetting("SENTRY_PROJECT", "sentry.project")
 val sentryToken = sentrySetting("SENTRY_AUTH_TOKEN", "sentry.authToken")
 val sentryCanUpload = sentryOrg != null && sentryProject != null && sentryToken != null
 
+/**
+ * AdMob ids, from the environment or local.properties like Sentry's above:
+ *
+ *     admob.appId=ca-app-pub-XXXXXXXXXXXXXXXX~YYYYYYYYYY
+ *     admob.rewardedId=ca-app-pub-XXXXXXXXXXXXXXXX/ZZZZZZZZZZ
+ *     admob.nativeId=ca-app-pub-XXXXXXXXXXXXXXXX/WWWWWWWWWW   (between reels)
+ *
+ * Debug builds always use Google's published test ids, whatever is set: tapping
+ * your own live ads while testing is against AdMob policy and can get the account
+ * suspended. A release build without real ids falls back to the test ids too, and
+ * says so - it shows test ads and earns nothing, but it builds.
+ */
+val admobTestAppId = "ca-app-pub-3940256099942544~3347511713"
+val admobTestRewardedId = "ca-app-pub-3940256099942544/5224354917"
+val admobTestNativeId = "ca-app-pub-3940256099942544/2247696110"
+val admobAppId = sentrySetting("ADMOB_APP_ID", "admob.appId")
+val admobRewardedId = sentrySetting("ADMOB_REWARDED_ID", "admob.rewardedId")
+val admobNativeId = sentrySetting("ADMOB_NATIVE_ID", "admob.nativeId")
+if (admobAppId == null || admobRewardedId == null || admobNativeId == null) {
+    logger.warn("AdMob ids not set (admob.appId / admob.rewardedId / admob.nativeId): release builds will show test ads")
+}
+
 android {
     namespace = "com.iqsocial.iq_message"
     // androidx.core 1.19 / lifecycle 2.11 / activity 1.13 all require API 37 to compile against.
@@ -72,6 +94,14 @@ android {
         // means "off": the SDK starts, finds no DSN, and sends nothing.
         manifestPlaceholders["sentryDsn"] = sentryDsn
         manifestPlaceholders["sentryEnvironment"] = "release"
+
+        manifestPlaceholders["admobAppId"] = admobAppId ?: admobTestAppId
+        buildConfigField(
+            "String", "ADMOB_REWARDED_ID", "\"${admobRewardedId ?: admobTestRewardedId}\""
+        )
+        buildConfigField(
+            "String", "ADMOB_NATIVE_ID", "\"${admobNativeId ?: admobTestNativeId}\""
+        )
     }
 
     /**
@@ -155,6 +185,11 @@ android {
             // Crashes from a phone on the desk are not crashes in the wild, and
             // mixing them makes both harder to read. Sentry filters on this.
             manifestPlaceholders["sentryEnvironment"] = "debug"
+
+            // Test ads only, always - see the AdMob ids at the top of this file.
+            manifestPlaceholders["admobAppId"] = admobTestAppId
+            buildConfigField("String", "ADMOB_REWARDED_ID", "\"$admobTestRewardedId\"")
+            buildConfigField("String", "ADMOB_NATIVE_ID", "\"$admobTestNativeId\"")
         }
     }
     compileOptions {
@@ -163,6 +198,8 @@ android {
     }
     buildFeatures {
         compose = true
+        // For BuildConfig.ADMOB_REWARDED_ID.
+        buildConfig = true
     }
 }
 
@@ -187,6 +224,13 @@ dependencies {
     implementation(libs.firebase.messaging)
     implementation(libs.firebase.analytics)
     implementation(libs.firebase.crashlytics)
+    implementation(libs.play.services.ads)
+    // AdMob mediation (bidding): which network fills an ad is decided in the AdMob
+    // console, not here. The adapters start with MobileAds.initialize, so no code
+    // calls them. Their network ids also live in the console, not in this build.
+    implementation(libs.admob.mediation.pangle)
+    implementation(libs.admob.mediation.mintegral)
+    implementation(libs.admob.mediation.meta)
     implementation(libs.livekit.android)
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)
@@ -241,6 +285,18 @@ sentry {
                 InstrumentationFeature.DATABASE,
                 InstrumentationFeature.FILE_IO,
                 InstrumentationFeature.COMPOSE
+            )
+        )
+        // The ad networks' own code is left alone. Pangle ships obfuscated classes
+        // the instrumentation cannot rewrite, and the build fails on them; none of
+        // it is this app's to measure in any case.
+        excludes.set(
+            setOf(
+                "com/bytedance/**",
+                "com/pgl/**",
+                "com/pangle/**",
+                "com/mbridge/**",
+                "com/facebook/ads/**"
             )
         )
     }

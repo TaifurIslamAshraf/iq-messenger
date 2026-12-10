@@ -3,6 +3,7 @@ package com.iqsocial.iq_message.ui.components
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -45,6 +46,16 @@ fun CallVideo(
     /** Your own camera is drawn mirrored, as a mirror would. */
     mirror: Boolean = false
 ) {
+    // Made again whenever the room changes. A renderer is tied to the room it was
+    // set up with, and one set up before there was any - the call screen opening
+    // on Answer, ahead of the server - stayed black for the whole call.
+    key(CallEngine.renderRoom) {
+        RoomVideo(track, modifier, fill, mirror)
+    }
+}
+
+@Composable
+private fun RoomVideo(track: VideoTrack?, modifier: Modifier, fill: Boolean, mirror: Boolean) {
     var view by remember { mutableStateOf<TextureViewRenderer?>(null) }
 
     AndroidView(

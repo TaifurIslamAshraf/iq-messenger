@@ -96,11 +96,6 @@ fun MediaViewer(
     video: Boolean,
     /** What the bubble is already showing, so the screen is never empty first. */
     placeholder: ImageBitmap?,
-    /**
-     * False hides Save. Off for what the peer sent when they have turned screenshots
-     * off: a button that copies their photo out would undo what that setting asks.
-     */
-    canSave: Boolean = true,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -199,25 +194,25 @@ fun MediaViewer(
             ) {
                 ViewerButton(IqIcons.Close, "Close", onClick = onDismiss)
                 Spacer(Modifier.weight(1f))
-                if (canSave) {
-                    if (saving) {
-                        Box(
-                            Modifier.size(IqTheme.dimens.iconButton),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            CircularProgressIndicator(
-                                Modifier.size(IqTheme.dimens.icon),
-                                color = Color.White,
-                                strokeWidth = 2.dp
-                            )
-                        }
-                    } else {
-                        ViewerButton(
-                            IqIcons.Download,
-                            if (video) "Download video" else "Save photo",
-                            onClick = { onSave() }
+                // On everybody's media, whoever sent it. The sender's screenshot
+                // setting blocks screenshots; it does not decide this.
+                if (saving) {
+                    Box(
+                        Modifier.size(IqTheme.dimens.iconButton),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(
+                            Modifier.size(IqTheme.dimens.icon),
+                            color = Color.White,
+                            strokeWidth = 2.dp
                         )
                     }
+                } else {
+                    ViewerButton(
+                        IqIcons.Download,
+                        if (video) "Download video" else "Save photo",
+                        onClick = { onSave() }
+                    )
                 }
             }
         }
