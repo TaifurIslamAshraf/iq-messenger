@@ -31,7 +31,12 @@ import kotlinx.coroutines.launch
 object CallEngine {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private var room: Room? = null
+    /**
+     * State rather than a plain field, so the video views can follow it: a view
+     * made before the room existed has to be made again once it does - see
+     * [renderRoom].
+     */
+    private var room by mutableStateOf<Room?>(null)
     private var events: Job? = null
 
     /** True once this device is actually in the room, not merely dialling. */
@@ -84,6 +89,17 @@ object CallEngine {
 
     /** Your own camera, for the small preview. Null until it is on. */
     var localVideo by mutableStateOf<VideoTrack?>(null)
+        private set
+
+    /**
+     * Whether the camera in use faces you.
+     *
+     * The self-view mirrors only then. A front camera shown mirrored behaves like a
+     * mirror, which is what people expect of their own face; the back camera
+     * mirrored turns the world round - writing reads backwards - so it is shown as
+     * it is. Every camera track starts on the front one.
+     */
+    var frontCamera by mutableStateOf(true)
         private set
 
     /**
@@ -182,22 +198,12 @@ object CallEngine {
         leaving = false
         // Also here: a call can be joined from a push before init has run.
         TunedCameraProvider.register()
-        // LiveKit's own audio handling is switched off. By default it runs Twilio's
-        // AudioSwitch, which on joining picks an output from its own list -
-        // Bluetooth, wired, **speakerphone**, earpiece, in that order - and so put
-        // every voice call on the loudspeaker a moment after [CallAudio] had put it
-        // to the ear. Two things deciding where the sound goes is one too many;
-        // [CallAudio] already takes the focus and the mode and follows headsets,
-        // so it is the only one now.
-        val created = LiveKit.create(
-            appContext = context.applicationContext,
-            options = roomOptions(group),
-            overrides = io.livekit.android.LiveKitOverrides(
-                audioOptions = io.livekit.android.AudioOptions(
-                    audioHandler = io.livekit.android.audio.NoAudioHandler()
-                )
-            )
-        )
+        // The room made while it rang, with the camera already open in it - see
+        // [prepareCamera]. Only if it was made for the same kind of call; otherwise
+        // it is let go, lens and all, before a new one is made.
+        val reuse = staged?.takeIf { stagedGroup == group && video }
+        if (reuse != null) staged = null else releaseStaged()
+        val created = reuse ?: createRoom(context, group)
         startedAsVideo = video
         room = created
 
@@ -296,10 +302,24 @@ object CallEngine {
 
         scope.launch {
             runCatching { created.connect(connection.url, connection.token) }
-                .onFailure {
+                .onFailure { why ->
+                    android.util.Log.w("CallEngine", "Could not join the call", why)
+                    // Not this call's room any more - hung up while it was joining,
+                    // perhaps with another call up since - so there is nothing here
+                    // to take down.
+                    if (room !== created) return@launch
+                    val dropped = !leaving
                     clear()
+                    runCatching { created.release() }
+                    // The same as a room that collapses: the call is over, and the
+                    // server and the person both have to hear it. It used only to
+                    // tidy up here, which left the call screen reading "Connecting"
+                    // for good.
+                    if (dropped) onConnectionLost?.invoke()
                     return@launch
                 }
+            // Hung up in the moment it took to join.
+            if (room !== created) return@launch
             connected = true
             // Audio first. A call with no picture is a call; a call with no sound is
             // not, so the microphone is never left behind a camera that may fail.
@@ -342,6 +362,81 @@ object CallEngine {
             }
             refresh(created)
         }
+    }
+
+    /**
+     * LiveKit's own audio handling is switched off. By default it runs Twilio's
+     * AudioSwitch, which on joining picks an output from its own list - Bluetooth,
+     * wired, **speakerphone**, earpiece, in that order - and so put every voice call
+     * on the loudspeaker a moment after [CallAudio] had put it to the ear. Two things
+     * deciding where the sound goes is one too many; [CallAudio] already takes the
+     * focus and the mode and follows headsets, so it is the only one now.
+     */
+    private fun createRoom(context: Context, group: Boolean): Room = LiveKit.create(
+        appContext = context.applicationContext,
+        options = roomOptions(group),
+        overrides = io.livekit.android.LiveKitOverrides(
+            audioOptions = io.livekit.android.AudioOptions(
+                audioHandler = io.livekit.android.audio.NoAudioHandler()
+            )
+        )
+    )
+
+    /**
+     * A room made while a video call is still ringing, not joined, holding the camera
+     * open so that answering does not wait for the lens.
+     *
+     * Opening a camera takes most of a second, and it used to start only once the
+     * call was answered - so the first thing an answered video call showed was a
+     * blank square. Nothing is sent from here: publishing still waits for [connect],
+     * which picks this room up instead of making its own.
+     */
+    private var staged by mutableStateOf<Room?>(null)
+    private var stagedGroup = false
+
+    /**
+     * Opens the camera for a video call that is ringing here.
+     *
+     * Only while the app is on screen: Android lets an app in the background keep a
+     * camera it has, but not open one, and a camera taken away underneath would be
+     * published as a black picture. Returns whether the camera is open.
+     */
+    fun prepareCamera(context: Context, group: Boolean): Boolean {
+        if (room != null) return false
+        if (staged != null) return warmCamera != null
+        TunedCameraProvider.register()
+        val created = runCatching { createRoom(context, group) }.getOrNull() ?: return false
+        staged = created
+        stagedGroup = group
+        openCamera(created)
+        // Refused - no permission yet, the lens busy - so there is nothing to keep.
+        if (warmCamera == null) releaseStaged()
+        return warmCamera != null
+    }
+
+    /**
+     * Lets go of the ringing-time camera and its room.
+     *
+     * For a call declined, missed or ended while it rang, and for the app leaving the
+     * screen while it rings - a camera the system takes back would otherwise be the
+     * one published once the call is answered.
+     */
+    fun releaseStaged() {
+        val r = staged ?: return
+        staged = null
+        // Joined meanwhile: the camera is the call's now, and not this to close.
+        if (room == null) {
+            warmCamera?.let { track ->
+                warmCamera = null
+                runCatching { track.stopCapture() }
+                runCatching { track.stop() }
+                runCatching { track.dispose() }
+            }
+            localVideo = null
+            cameraOn = false
+            frontCamera = true
+        }
+        runCatching { r.release() }
     }
 
     fun toggleMic() {
@@ -575,18 +670,43 @@ object CallEngine {
         if (inVideo) toSpeakerIfAtEar()
     }
 
-    /** Front to back and back again. */
+    /**
+     * Front to back and back again.
+     *
+     * The side wanted is named. Left to itself the SDK steps to the next camera on
+     * the phone's list, and a phone with two lenses on the back has three or more on
+     * it - so "flip" could go from one back camera to another, and the mirror, which
+     * only knows two sides, came out on the wrong one.
+     *
+     * One at a time: a second press while the lens is still changing is refused by
+     * the camera, and counting it would leave the mirror a step out.
+     */
     fun flipCamera() {
         val r = room ?: return
-        scope.launch {
+        if (flipping?.isActive == true) return
+        flipping = scope.launch {
             runCatching {
-                r.localParticipant.getTrackPublication(io.livekit.android.room.track.Track.Source.CAMERA)
-                    ?.track
-                    ?.let { it as? io.livekit.android.room.track.LocalVideoTrack }
-                    ?.switchCamera()
+                val track = r.localParticipant
+                    .getTrackPublication(io.livekit.android.room.track.Track.Source.CAMERA)
+                    ?.track as? io.livekit.android.room.track.LocalVideoTrack
+                    ?: return@runCatching
+                val toFront = !frontCamera
+                track.switchCamera(
+                    position = if (toFront) {
+                        io.livekit.android.room.track.CameraPosition.FRONT
+                    } else {
+                        io.livekit.android.room.track.CameraPosition.BACK
+                    }
+                )
+                // The mirror follows the lens, so the back camera is not shown
+                // reversed.
+                frontCamera = toFront
+                delay(FLIP_SETTLE_MS)
             }
         }
     }
+
+    private var flipping: Job? = null
 
     /**
      * Earpiece or loudspeaker - and neither, when a headset is attached.
@@ -641,14 +761,28 @@ object CallEngine {
      *
      * Required before it will show anything: the decoder draws into the room's EGL
      * context, and a renderer that does not share it stays black. Harmless before a
-     * room exists - the view simply waits for the next one.
+     * room exists, but the view is then black for good - which is why [CallVideo]
+     * makes its view again whenever [renderRoom] changes.
      */
     fun initRenderer(view: io.livekit.android.renderer.TextureViewRenderer) {
-        runCatching { room?.initVideoRenderer(view) }
+        runCatching { renderRoom?.initVideoRenderer(view) }
     }
+
+    /**
+     * The room video is drawn with: the call's, or while a video call is still
+     * ringing, the one holding the camera opened for it. Null before either.
+     *
+     * Observable. The call screen now opens the moment Answer is pressed, before
+     * the server has answered and so before there is a room - and a view made then
+     * stayed black for the whole call. The views key themselves on this instead.
+     */
+    val renderRoom: Room? get() = room ?: staged
 
     /** Leaves the room and lets go of everything it was holding. */
     fun disconnect() {
+        // A call that ended while it was still ringing has no room, only the
+        // camera opened for it.
+        releaseStaged()
         // Said before the room is touched, so the `Disconnected` this causes is
         // read as a hang-up rather than as the line going dead.
         leaving = true
@@ -699,6 +833,7 @@ object CallEngine {
         routeBeforeShare = null
         startedAsVideo = false
         localVideo = null
+        frontCamera = true
         remoteFeeds = emptyList()
         speaking = emptySet()
     }
@@ -834,6 +969,7 @@ object CallEngine {
             track.startCapture()
             warmCamera = track
             localVideo = track
+            frontCamera = true
             cameraOn = true
         }.onFailure {
             android.util.Log.w("CallEngine", "Could not open the camera early", it)
@@ -847,6 +983,7 @@ object CallEngine {
                 val track = me.createVideoTrack(videoProcessor = cameraFilter)
                 track.start()
                 track.startCapture()
+                frontCamera = true
                 me.publishVideoTrack(track)
             }.onFailure {
                 android.util.Log.w("CallEngine", "Could not publish the filtered camera", it)
@@ -985,6 +1122,9 @@ object CallEngine {
 
     /** How long after a screen share ends before the camera is opened again. */
     private const val CAMERA_RETURN_MS = 400L
+
+    /** How long one camera flip is given before the next is listened to. */
+    private const val FLIP_SETTLE_MS = 800L
 
     private const val SHARE_TAG = "ScreenShare"
 }

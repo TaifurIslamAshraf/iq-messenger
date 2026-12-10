@@ -59,6 +59,8 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -68,6 +70,7 @@ import androidx.compose.runtime.derivedStateOf
 import android.content.Context
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -104,15 +107,15 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withLink
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -181,6 +184,7 @@ import com.iqsocial.iq_message.ui.components.watchForScreenshotGesture
 import com.iqsocial.iq_message.ui.components.ChatWallpaper
 import com.iqsocial.iq_message.ui.components.CircleIconButton
 import com.iqsocial.iq_message.ui.components.HairlineDivider
+import com.iqsocial.iq_message.ui.components.KeepScreenOn
 import com.iqsocial.iq_message.ui.components.TypingDots
 import com.iqsocial.iq_message.ui.icons.IqIcons
 import com.iqsocial.iq_message.ui.theme.ChatCanvas
@@ -547,6 +551,13 @@ fun ChatScreen(
     var recordingMs by remember { mutableStateOf(0L) }
     var recording by remember { mutableStateOf(false) }
     var recordingPaused by remember { mutableStateOf(false) }
+    /**
+     * A recording stopped by leaving the app, waiting to be sent or thrown away.
+     *
+     * The bar stays up over it, held, so it is there on coming back - and so no
+     * other can be started until something is done about this one.
+     */
+    var heldRecording by remember { mutableStateOf<VoiceRecorder.Recording?>(null) }
     /** The latest loudness readings, oldest first, for the live waveform. */
     var recordingLevels by remember { mutableStateOf<List<Int>>(emptyList()) }
     var info by remember(conversationId) { mutableStateOf<MessageInfo?>(null) }
@@ -1367,6 +1378,12 @@ fun ChatScreen(
     }
 
     fun startRecording() {
+        // One at a time: the one going has to be sent or thrown away first.
+        if (recording) return
+        if (recorder.busyElsewhere) {
+            threadError = "Finish the voice message you're already recording first"
+            return
+        }
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) {
@@ -1387,11 +1404,14 @@ fun ChatScreen(
         if (!recording) return
         recording = false
         recordingPaused = false
+        val held = heldRecording
+        heldRecording = null
         if (!send) {
             recorder.cancel()
+            held?.file?.delete()
             return
         }
-        val result = recorder.stop()
+        val result = held ?: recorder.stop()
         if (result == null) {
             threadError = "Too short to send"
             return
@@ -1402,6 +1422,10 @@ fun ChatScreen(
     /** The pause button in the recording bar: holds the recording, or carries on. */
     fun toggleRecordingPause() {
         if (!recording) return
+        if (heldRecording != null) {
+            threadError = "This recording stopped when you left. Send it or delete it."
+            return
+        }
         val ok = if (recordingPaused) recorder.resume() else recorder.pause()
         if (ok) recordingPaused = recorder.isPaused
         else threadError = "This phone could not pause the recording"
@@ -1414,16 +1438,55 @@ fun ChatScreen(
     LaunchedEffect(recording) {
         while (recording) {
             delay(100)
+            // Stopped and held: the bar keeps the length and shape it ended with.
+            if (heldRecording != null) continue
             recordingMs = recorder.elapsedMs()
             recordingLevels = recorder.recent(LIVE_WAVE_SAMPLES)
         }
     }
 
+    // Nobody touches the screen while talking, and a screen that timed out would
+    // end the recording half way through a sentence - see below.
+    if (recording && heldRecording == null) KeepScreenOn()
+
+    // The app is left - home, another app, the screen locked - with the chat still
+    // composed behind it. The microphone stops there and then. What was said is
+    // kept rather than thrown away: the chat is still the one open, so its owner is
+    // coming back to it, and finds the bar waiting to send or delete.
+    DisposableEffect(conversationId, lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && recorder.isRecording) {
+                val result = recorder.stop()
+                if (result == null) {
+                    // Too short to be anything.
+                    recording = false
+                    recordingPaused = false
+                } else {
+                    heldRecording = result
+                    recordingMs = result.durationMs
+                    recordingPaused = true
+                }
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+
     // Tap to record means a recording can still be going when the chat is left:
     // the back gesture, a notification, another chat. Nobody is there to send it,
     // so it is thrown away rather than left holding the microphone.
-    DisposableEffect(Unit) {
-        onDispose { if (recorder.isRecording) recorder.cancel() }
+    //
+    // On the conversation, not only on the screen going: the floating panel moves
+    // from one chat to the next with this screen still up, and the recording went
+    // along with it - running on in the next chat, and sent to whoever that was.
+    DisposableEffect(conversationId) {
+        onDispose {
+            recorder.cancel()
+            heldRecording?.file?.delete()
+            heldRecording = null
+            recording = false
+            recordingPaused = false
+        }
     }
 
     fun sendLive(text: String) {
@@ -1513,6 +1576,12 @@ fun ChatScreen(
                 onReport = peer?.uid?.takeIf { it.isNotBlank() }?.let { uid ->
                     { reporting = ReportSubject.Person(uid, person.name) }
                 },
+                access = access,
+                messagesBusy = messagesBusy,
+                callsBusy = callsBusy,
+                permissionsFailed = callsFailed,
+                onAllowMessages = ::allowMessages,
+                onAllowCalls = ::allowCalls,
                 canCall = access.canCall
             )
 
@@ -1960,9 +2029,6 @@ fun ChatScreen(
             // What the bubble already has, so the screen is never blank while the
             // full file is fetched.
             placeholder = MediaCache.peek(shot.id) ?: MediaCache.peekTiny(shot.id),
-            // Your own media is always yours to save. The peer's only when they
-            // allow screenshots - the same line SecureScreen above holds.
-            canSave = shot.fromMe || peerAllows,
             onDismiss = { viewing = null }
         )
     }
@@ -2522,7 +2588,7 @@ private fun LinkImage(url: String, size: Dp, shape: Shape) {
  * white on crimson, grey on white - so it reads as part of it either way.
  */
 @Composable
-private fun LinkInBubble(preview: LinkPreview, fromMe: Boolean) {
+private fun LinkInBubble(preview: LinkPreview, fromMe: Boolean, onLongPress: () -> Unit = {}) {
     val d = IqTheme.dimens
     val panel = if (fromMe) Color.White.copy(alpha = 0.16f) else Color.White
     val title = if (fromMe) Color.White else Ink
@@ -2534,7 +2600,11 @@ private fun LinkInBubble(preview: LinkPreview, fromMe: Boolean) {
             .padding(top = d.gapXs)
             .clip(RoundedCornerShape(d.radiusMd))
             .background(panel)
-            .clickable { runCatching { uriHandler.openUri(preview.url) } }
+            // A hold is the message's, as it is anywhere else on the bubble.
+            .combinedClickable(
+                onClick = { runCatching { uriHandler.openUri(preview.url) } },
+                onLongClick = onLongPress
+            )
     ) {
         preview.imageUrl?.let {
             LinkImage(
@@ -2783,6 +2853,13 @@ private fun ChatTopBar(
     onPermissions: () -> Unit = {},
     /** Reporting the person, with this chat as the evidence; null while who they are is unknown. */
     onReport: (() -> Unit)? = null,
+    /** Who may do what here; the menu shows it and switches it. */
+    access: ConversationAccess = ConversationAccess.OPEN,
+    messagesBusy: Boolean = false,
+    callsBusy: Boolean = false,
+    permissionsFailed: Boolean = false,
+    onAllowMessages: (Boolean) -> Unit = {},
+    onAllowCalls: (Boolean) -> Unit = {},
     /** Whether they let this phone call them; only changes what a screen reader hears. */
     canCall: Boolean = true
 ) {
@@ -2873,13 +2950,8 @@ private fun ChatTopBar(
                     size = d.iconButtonSm
                 )
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                    DropdownMenuItem(
-                        text = { Text("Conversation details") },
-                        onClick = {
-                            menuOpen = false
-                            onDetails()
-                        }
-                    )
+                    // "Conversation details" was first here; taken out of the menu.
+                    // Its panel (onDetails) is kept, but nothing opens it for now.
                     DropdownMenuItem(
                         text = { Text("Search in chat") },
                         onClick = {
@@ -2887,24 +2959,61 @@ private fun ChatTopBar(
                             onSearch()
                         }
                     )
-                    DropdownMenuItem(
-                        text = { Text("Shared media") },
-                        onClick = {
-                            menuOpen = false
-                            onShared()
-                        }
-                    )
+                    // "Shared media" moved to the person's profile, as tabs.
+                    // The three permission lines sit in the menu itself rather than
+                    // behind a "Permissions" item, so they are seen at a glance. The
+                    // switches keep the menu open, so the change can be watched.
+                    // (onPermissions still opens the full sheet; nothing calls it now.)
                     HairlineDivider()
-                    // Who may call is decided here, per person - there is no
-                    // account-wide setting any more.
-                    DropdownMenuItem(
-                        text = { Text("Permissions") },
-                        onClick = {
-                            menuOpen = false
-                            onPermissions()
-                        }
+                    val name = person.name
+                    val theirRequestWaits =
+                        access.request == RequestSide.INCOMING || access.request == RequestSide.REJECTED
+                    MenuSwitchItem(
+                        icon = IqIcons.ChatOutline,
+                        title = "Allow messages",
+                        detail = when {
+                            access.peerCanSend -> "$name can message you"
+                            theirRequestWaits -> "Turn on to accept their request"
+                            else -> "$name can't message you"
+                        },
+                        checked = access.peerCanSend,
+                        busy = messagesBusy,
+                        onChange = onAllowMessages
                     )
+                    MenuSwitchItem(
+                        icon = IqIcons.Phone,
+                        title = "Allow calls",
+                        detail = if (access.peerCanCall) "$name can call you" else "$name can't call you",
+                        checked = access.peerCanCall,
+                        busy = callsBusy,
+                        onChange = onAllowCalls
+                    )
+                    // Their answer, not ours: shown, not switchable.
+                    DropdownMenuItem(
+                        leadingIcon = { Icon(IqIcons.Videocam, null, tint = InkMuted) },
+                        text = {
+                            Column {
+                                Text("Calling $name", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    if (access.canCall) "$name lets you call them"
+                                    else "Not allowed yet. Tap call to ask.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (access.canCall) OnlineGreen else InkMuted
+                                )
+                            }
+                        },
+                        onClick = { menuOpen = false }
+                    )
+                    if (permissionsFailed) {
+                        Text(
+                            "Couldn't save. Check your connection and try again.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Crimson,
+                            modifier = Modifier.padding(horizontal = d.gapLg, vertical = d.gapXs)
+                        )
+                    }
                     onReport?.let { report ->
+                        HairlineDivider()
                         DropdownMenuItem(
                             text = { Text("Report", color = Crimson) },
                             onClick = {
@@ -2920,6 +3029,47 @@ private fun ChatTopBar(
     }
 }
 
+/** A menu line that is a switch: the whole line toggles, the menu stays open. */
+@Composable
+private fun MenuSwitchItem(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    detail: String,
+    checked: Boolean,
+    busy: Boolean,
+    onChange: (Boolean) -> Unit
+) {
+    DropdownMenuItem(
+        leadingIcon = { Icon(icon, null, tint = InkMuted) },
+        text = {
+            Column {
+                Text(title)
+                Text(
+                    detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = InkMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        },
+        trailingIcon = {
+            Switch(
+                checked = checked,
+                onCheckedChange = null,
+                enabled = !busy,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = Crimson,
+                    checkedBorderColor = Crimson
+                )
+            )
+        },
+        enabled = !busy,
+        onClick = { onChange(!checked) }
+    )
+}
+
 /* -- message rendering ------------------------------------------------------ */
 
 /**
@@ -2930,18 +3080,25 @@ private fun ChatTopBar(
  * a muted bubble of its own, not a coloured strip.
  */
 @Composable
-private fun ReplyContext(quoted: QuotedMessage, fromMe: Boolean, onJump: () -> Unit) {
+private fun ReplyContext(
+    quoted: QuotedMessage,
+    fromMe: Boolean,
+    onJump: () -> Unit,
+    /** Holding the quote is holding the reply it belongs to. */
+    onLongPress: () -> Unit = {}
+) {
     val d = IqTheme.dimens
     Column(
         horizontalAlignment = if (fromMe) Alignment.End else Alignment.Start,
         modifier = Modifier
             .padding(bottom = d.gapXs)
             // The quote is a pointer, so it should behave like one: following it is
-            // the only thing anybody wants from it.
-            .clickable(
+            // the only thing a tap on it wants.
+            .combinedClickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
-                onClick = onJump
+                onClick = onJump,
+                onLongClick = onLongPress
             )
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -3617,9 +3774,12 @@ private fun MessageRow(
                 modifier = Modifier.fillMaxWidth(0.84f)
             ) {
                 message.quoted?.let { quote ->
-                    ReplyContext(quote, message.fromMe) {
-                        if (quote.id.isNotBlank()) onJumpToQuoted(quote.id)
-                    }
+                    ReplyContext(
+                        quoted = quote,
+                        fromMe = message.fromMe,
+                        onJump = { if (quote.id.isNotBlank()) onJumpToQuoted(quote.id) },
+                        onLongPress = { onLongPress(marks.bubbleInRoot()) }
+                    )
                 }
                 Box(
                     // Kept only to anchor the long-press tray, which asks for it
@@ -3692,9 +3852,21 @@ private fun MessageRow(
                             // and after it is sent.
                             message.mediaKind == "image" ||
                                 message.mediaKind == "video" ->
-                                    ImageBubble(message, onOpenMedia)
+                                    ImageBubble(
+                                        message = message,
+                                        onOpen = onOpenMedia,
+                                        onLongPress = { onLongPress(marks.bubbleInRoot()) }
+                                    )
+                            // Every bubble with a button of its own is handed the
+                            // row's long press too: a button takes the press it
+                            // lands on, so a hold there never reached the row and
+                            // brought up nothing.
                             message.kind == MessageKind.CALL ->
-                                CallBubble(message) { video -> onCallBack(video) }
+                                CallBubble(
+                                    message = message,
+                                    onCallBack = { video -> onCallBack(video) },
+                                    onLongPress = { onLongPress(marks.bubbleInRoot()) }
+                                )
                             message.kind == MessageKind.CALL_REQUEST ->
                                 CallRequestBubble(
                                     message = message,
@@ -3702,10 +3874,18 @@ private fun MessageRow(
                                     state = callRequest,
                                     busy = callRequestBusy,
                                     onAllow = onAllowCall,
-                                    onDecline = onDeclineCall
+                                    onDecline = onDeclineCall,
+                                    onLongPress = { onLongPress(marks.bubbleInRoot()) }
                                 )
-                            message.kind == MessageKind.VOICE -> VoiceBubble(message)
-                            else -> TextBubble(message)
+                            message.kind == MessageKind.VOICE -> VoiceBubble(
+                                message = message,
+                                onLongPress = { onLongPress(marks.bubbleInRoot()) }
+                            )
+                            else -> TextBubble(
+                                message = message,
+                                onTap = onTap,
+                                onLongPress = { onLongPress(marks.bubbleInRoot()) }
+                            )
                         }
                         // Room for the chip to hang into, so it overlaps the bubble
                         // without being clipped by the row below.
@@ -3753,7 +3933,15 @@ private fun MessageRow(
  * is one, sits under the picture in the same bubble.
  */
 @Composable
-private fun ImageBubble(message: Message, onOpen: () -> Unit = {}) {
+private fun ImageBubble(
+    message: Message,
+    onOpen: () -> Unit = {},
+    /**
+     * The row's own long press. The picture's tap handler sits above the row's and
+     * takes the press first, so without this a held finger on a photo did nothing.
+     */
+    onLongPress: () -> Unit = {}
+) {
     val d = IqTheme.dimens
     val isVideo = message.mediaKind == "video"
     val bitmap by rememberThreadPreview(message.id, message.localUri, isVideo)
@@ -3766,10 +3954,11 @@ private fun ImageBubble(message: Message, onOpen: () -> Unit = {}) {
     val shape = RoundedCornerShape(d.scaled(15))
     Column(
         Modifier
-            // Half the column a bubble of words gets. A photo reads at a glance and
-            // does not need the width a sentence does; at full width a thread of
-            // them is a column of pictures with the conversation squeezed between.
-            .fillMaxWidth(0.5f)
+            // Two thirds of the column a bubble of words gets. A photo reads at a
+            // glance and does not need the full width a sentence does; at full width
+            // a thread of them is a column of pictures with the conversation
+            // squeezed between. Half was too small to make out.
+            .fillMaxWidth(0.68f)
             .clip(shape)
             .background(if (message.fromMe) Crimson else Paper)
     ) {
@@ -3783,10 +3972,11 @@ private fun ImageBubble(message: Message, onOpen: () -> Unit = {}) {
                 // ring, and there is nothing on the server to open yet.
                 .then(
                     if (message.uploadProgress < 0f) {
-                        Modifier.clickable(
+                        Modifier.combinedClickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
-                            onClick = onOpen
+                            onClick = onOpen,
+                            onLongClick = onLongPress
                         )
                     } else {
                         Modifier
@@ -3947,40 +4137,80 @@ private fun UploadProgress(progress: Float, failed: Boolean) {
 /**
  * The message, with its links made to open.
  *
- * `LinkAnnotation` rather than a tap handler of our own: the text layout knows where
- * each link actually is after wrapping, which a gesture on the whole bubble cannot,
- * and it is what gives long-press-to-copy-link and accessibility for free.
+ * A tap handler of our own on the text, not `LinkAnnotation`. A `LinkAnnotation`
+ * takes every press that lands on the link, the long one included, so holding a
+ * link brought up nothing - and a message that is only a link is all link. Here the
+ * text layout still says where each link is after wrapping: a tap on one opens it,
+ * a tap anywhere else is the row's tap, and a hold anywhere is the row's hold.
+ *
+ * Text with no link in it gets no handler at all, and the row's own gestures reach
+ * it untouched, as before.
  *
  * Underlined, not just coloured. On your own bubble the only colour available is a
  * tint of white, and a tint of white on crimson is the kind of difference that
  * disappears outdoors; the underline is what carries on both backgrounds.
  */
 @Composable
-private fun linkedText(text: String, fromMe: Boolean): AnnotatedString {
-    val colour = if (fromMe) Color.White else Crimson
+private fun LinkedText(
+    text: String,
+    fromMe: Boolean,
+    colour: Color,
+    onTap: () -> Unit,
+    onLongPress: () -> Unit
+) {
+    val linkColour = if (fromMe) Color.White else Crimson
     // One remember, and no early return before it: a conditional remember changes
     // the shape of the composition between one text and the next, which is the kind
     // of thing that works until the day it does not.
-    return remember(text, colour) {
+    val body = remember(text, linkColour) {
         val spans = LinkPreviewApi.linksIn(text)
         if (spans.isEmpty()) return@remember AnnotatedString(text)
 
-        val styles = TextLinkStyles(
-            style = SpanStyle(color = colour, textDecoration = TextDecoration.Underline)
-        )
+        val style = SpanStyle(color = linkColour, textDecoration = TextDecoration.Underline)
         buildAnnotatedString {
             var at = 0
             spans.forEach { span ->
                 if (span.from > at) append(text.substring(at, span.from))
-                withLink(LinkAnnotation.Url(span.url, styles)) {
-                    append(text.substring(span.from, span.to))
-                }
+                pushStringAnnotation(LINK_TAG, span.url)
+                withStyle(style) { append(text.substring(span.from, span.to)) }
+                pop()
                 at = span.to
             }
             if (at < text.length) append(text.substring(at))
         }
     }
+    val hasLinks = body.getStringAnnotations(LINK_TAG, 0, body.length).isNotEmpty()
+    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val uriHandler = LocalUriHandler.current
+    val haptics = LocalHapticFeedback.current
+    val latestTap by rememberUpdatedState(onTap)
+    val latestLongPress by rememberUpdatedState(onLongPress)
+
+    Text(
+        body,
+        style = MaterialTheme.typography.messageBody,
+        color = colour,
+        onTextLayout = { layout = it },
+        modifier = if (!hasLinks) Modifier else Modifier.pointerInput(body) {
+            detectTapGestures(
+                onTap = { at ->
+                    val url = layout?.let { result ->
+                        val offset = result.getOffsetForPosition(at)
+                        body.getStringAnnotations(LINK_TAG, offset, offset).firstOrNull()?.item
+                    }
+                    if (url != null) runCatching { uriHandler.openUri(url) } else latestTap()
+                },
+                onLongPress = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    latestLongPress()
+                }
+            )
+        }
+    )
 }
+
+/** Marks a link's range in a message, for [LinkedText]'s taps. */
+private const val LINK_TAG = "url"
 
 /**
  * A call that happened, drawn as a card rather than a sentence.
@@ -3994,7 +4224,11 @@ private fun linkedText(text: String, fromMe: Boolean): AnnotatedString {
  * people equally; colouring it by who dialled would be saying it was theirs.
  */
 @Composable
-private fun CallBubble(message: Message, onCallBack: (Boolean) -> Unit) {
+private fun CallBubble(
+    message: Message,
+    onCallBack: (Boolean) -> Unit,
+    onLongPress: () -> Unit = {}
+) {
     val d = IqTheme.dimens
     val note = message.call ?: return
     val shape = BubbleShape(
@@ -4059,7 +4293,10 @@ private fun CallBubble(message: Message, onCallBack: (Boolean) -> Unit) {
                 .height(d.buttonHeight)
                 .clip(RoundedCornerShape(d.radiusMd))
                 .background(Paper)
-                .clickable { onCallBack(note.video) },
+                .combinedClickable(
+                    onClick = { onCallBack(note.video) },
+                    onLongClick = onLongPress
+                ),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -4103,7 +4340,8 @@ private fun CallRequestBubble(
     state: CallRequestState?,
     busy: Boolean,
     onAllow: () -> Unit,
-    onDecline: () -> Unit
+    onDecline: () -> Unit,
+    onLongPress: () -> Unit = {}
 ) {
     val d = IqTheme.dimens
     val first = name.substringBefore(" ").ifBlank { name }
@@ -4150,8 +4388,8 @@ private fun CallRequestBubble(
         if (state == CallRequestState.ASKING_YOU) {
             Spacer(Modifier.height(d.gapMd))
             Row(horizontalArrangement = Arrangement.spacedBy(d.gapSm)) {
-                RequestChoice("Not now", Color.White, Ink, busy, Modifier.weight(1f), onDecline)
-                RequestChoice("Allow", Crimson, Color.White, busy, Modifier.weight(1f), onAllow)
+                RequestChoice("Not now", Color.White, Ink, busy, Modifier.weight(1f), onDecline, onLongPress)
+                RequestChoice("Allow", Crimson, Color.White, busy, Modifier.weight(1f), onAllow, onLongPress)
             }
         }
     }
@@ -4164,7 +4402,8 @@ private fun RequestChoice(
     content: Color,
     busy: Boolean,
     modifier: Modifier,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onLongPress: () -> Unit = {}
 ) {
     val d = IqTheme.dimens
     Box(
@@ -4172,7 +4411,7 @@ private fun RequestChoice(
             .height(d.buttonHeight)
             .clip(RoundedCornerShape(d.radiusMd))
             .background(background)
-            .clickable(enabled = !busy, onClick = onClick),
+            .combinedClickable(enabled = !busy, onClick = onClick, onLongClick = onLongPress),
         contentAlignment = Alignment.Center
     ) {
         Text(
@@ -4214,7 +4453,17 @@ private fun callDetail(note: CallNote): String {
 }
 
 @Composable
-private fun TextBubble(message: Message) {
+private fun TextBubble(
+    message: Message,
+    /** The row's tap (the time), for a press on the words that is not on a link. */
+    onTap: () -> Unit = {},
+    /**
+     * The row's long press. Links and the preview card take presses themselves, and
+     * a handler that takes the press is one the row's own never hears - so holding a
+     * message with a link in it brought up nothing.
+     */
+    onLongPress: () -> Unit = {}
+) {
     val d = IqTheme.dimens
     val shape = BubbleShape(
         fromMe = message.fromMe,
@@ -4252,23 +4501,22 @@ private fun TextBubble(message: Message) {
             .background(bg)
             .padding(horizontal = d.gapLg, vertical = d.gapMd)
     ) {
-        val body = linkedText(message.text, message.fromMe)
         val link = message.link
         if (link == null) {
-            Text(body, style = MaterialTheme.typography.messageBody, color = fg)
+            LinkedText(message.text, message.fromMe, fg, onTap, onLongPress)
         } else {
             // The words stay above the card: the message is what was written, and
             // the preview is what the server found out about it afterwards.
             Column(Modifier.widthIn(max = d.scaled(240))) {
-                Text(body, style = MaterialTheme.typography.messageBody, color = fg)
-                LinkInBubble(link, message.fromMe)
+                LinkedText(message.text, message.fromMe, fg, onTap, onLongPress)
+                LinkInBubble(link, message.fromMe, onLongPress)
             }
         }
     }
 }
 
 @Composable
-private fun VoiceBubble(message: Message) {
+private fun VoiceBubble(message: Message, onLongPress: () -> Unit = {}) {
     val d = IqTheme.dimens
     val context = LocalContext.current
     val token = remember { SessionStore(context).token }
@@ -4278,6 +4526,17 @@ private fun VoiceBubble(message: Message) {
     // wait looks like from the outside: it is coming, or it did not arrive.
     val fetching = VoicePlayer.loadingId == message.id
     val unplayable = VoicePlayer.failedId == message.id
+
+    /**
+     * Where a finger is holding the playing head, or null when none is.
+     *
+     * The wave follows the finger rather than the sound while it is being dragged,
+     * and the sound jumps once, when it is let go - a seek per pixel would be a
+     * stutter of fragments.
+     */
+    var scrub by remember(message.id, playing) { mutableStateOf<Float?>(null) }
+    val haptics = LocalHapticFeedback.current
+    val latestLongPress by rememberUpdatedState(onLongPress)
 
     val shape = BubbleShape(
         fromMe = message.fromMe,
@@ -4319,9 +4578,11 @@ private fun VoiceBubble(message: Message) {
                     // Nothing to play until it has been sent. While it is coming
                     // down the button stays live, because a tap then means "never
                     // mind" - the one thing a spinner on its own cannot offer.
-                    .clickable(enabled = !sending) {
-                        VoicePlayer.toggle(context, token, message.id)
-                    },
+                    .combinedClickable(
+                        enabled = !sending,
+                        onClick = { VoicePlayer.toggle(context, token, message.id) },
+                        onLongClick = onLongPress
+                    ),
                 contentAlignment = Alignment.Center
             ) {
                 val mark = if (message.fromMe) Crimson else Color.White
@@ -4353,10 +4614,40 @@ private fun VoiceBubble(message: Message) {
                 // Where the sound has got to, and only for the note that is
                 // actually sounding: every bubble reads the same player, and
                 // without this check they would all fill together.
-                played = if (playing) VoicePlayer.progress else 0f,
+                played = if (playing) scrub ?: VoicePlayer.progress else 0f,
                 color = if (message.fromMe) Color.White else Ink,
                 modifier = Modifier
                     .weight(1f)
+                    // Back and forward in the note that is sounding: a tap goes
+                    // there, a drag takes the playing head along. Only while it
+                    // sounds - on a still one, a sideways drag is the row's swipe
+                    // to reply and a tap the row's tap, as on any other message.
+                    // A hold is still the message's options, handed on because a
+                    // handler here takes the press the row would have had.
+                    .then(
+                        if (!playing) Modifier else Modifier
+                            .pointerInput(message.id) {
+                                detectTapGestures(
+                                    onTap = { VoicePlayer.seek(message.id, it.x / size.width) },
+                                    onLongPress = {
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        latestLongPress()
+                                    }
+                                )
+                            }
+                            .pointerInput(message.id) {
+                                detectHorizontalDragGestures(
+                                    onDragEnd = {
+                                        scrub?.let { VoicePlayer.seek(message.id, it) }
+                                        scrub = null
+                                    },
+                                    onDragCancel = { scrub = null }
+                                ) { change, _ ->
+                                    change.consume()
+                                    scrub = (change.position.x / size.width).coerceIn(0f, 1f)
+                                }
+                            }
+                    )
                     // A little taller than it was, so the peaks are something
                     // to look at rather than a texture.
                     .height(d.scaled(34))

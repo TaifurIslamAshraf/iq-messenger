@@ -1,5 +1,6 @@
 package com.iqsocial.iq_message
 
+import com.iqsocial.iq_message.data.ads.RewardedAds
 import android.app.Activity
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
@@ -62,6 +63,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // Analytics and Crashlytics, told who is signed in before anything else runs.
         Telemetry.init(this, SessionStore(this).load()?.uid)
+        // AdMob, started early and off the main thread, so the first rewarded ad
+        // does not also have to wait for the SDK.
+        RewardedAds.init(this)
         opened.value = conversationOf(intent)
         openCall.value = intent?.getBooleanExtra(EXTRA_OPEN_CALL, false) == true
         answerIfAsked(intent)

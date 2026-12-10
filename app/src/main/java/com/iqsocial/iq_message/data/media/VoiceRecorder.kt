@@ -48,6 +48,9 @@ class VoiceRecorder(private val context: Context) {
 
     val isRecording: Boolean get() = recorder != null
 
+    /** True while a different chat's recorder - another window's, say - is going. */
+    val busyElsewhere: Boolean get() = active.let { it != null && it !== this }
+
     /** True while a recording is held between [pause] and [resume]. */
     @Volatile
     var isPaused: Boolean = false
@@ -99,7 +102,7 @@ class VoiceRecorder(private val context: Context) {
     }
 
     fun start(): Boolean {
-        if (recorder != null) return false
+        if (recorder != null || busyElsewhere) return false
         // Opus where the phone can record it (Android 10 and later), as WhatsApp
         // does: about 180 KB a minute against the 470 KB AAC at 64 kbps came to,
         // and clearer speech at that size. Older phones cannot record Opus, so they
@@ -135,6 +138,7 @@ class VoiceRecorder(private val context: Context) {
             r.prepare()
             r.start()
             recorder = r
+            active = this
             output = file
             startedAt = System.currentTimeMillis()
             pausedTotal = 0L
@@ -173,6 +177,7 @@ class VoiceRecorder(private val context: Context) {
         val duration = elapsedMs()
         val file = output
         recorder = null
+        release()
         output = null
         sampling?.cancel()
         sampling = null
@@ -209,6 +214,7 @@ class VoiceRecorder(private val context: Context) {
     fun cancel() {
         val r = recorder ?: return
         recorder = null
+        release()
         isPaused = false
         sampling?.cancel()
         sampling = null
@@ -216,6 +222,10 @@ class VoiceRecorder(private val context: Context) {
         runCatching { r.release() }
         output?.delete()
         output = null
+    }
+
+    private fun release() {
+        if (active === this) active = null
     }
 
     /**
@@ -226,6 +236,16 @@ class VoiceRecorder(private val context: Context) {
 
     companion object {
         private const val TAG = "VoiceRecorder"
+
+        /**
+         * The one recorder that is going, anywhere in the app.
+         *
+         * A chat can be open in more than one place at once - the app, a floating
+         * chat, a bubble - and each has a recorder of its own. One voice, one
+         * microphone: until this one is sent or thrown away, no other starts.
+         */
+        @Volatile
+        private var active: VoiceRecorder? = null
 
         /** Below this a press reads as a mis-tap, not a message. */
         const val MIN_MS = 700L

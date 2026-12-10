@@ -200,7 +200,12 @@ sealed interface Route {
     data class PersonProfile(
         val uid: String,
         val name: String = "",
-        val photo: String = ""
+        val photo: String = "",
+        /**
+         * The chat it was opened from, if any: its shared media is shown on the
+         * profile as tabs, and tapping an item goes back to it in that chat.
+         */
+        val conversationId: String = ""
     ) : Route
     /**
      * The call screens carry nothing.
@@ -244,6 +249,48 @@ private fun screenName(route: Route, tab: HomeTab): String = when (route) {
     Route.VideoCall -> "video_call"
     Route.AudioCall -> "audio_call"
 }
+
+/**
+ * Keeps the camera open while a video call rings on screen, for [CallEngine.connect]
+ * to publish the moment it is answered.
+ *
+ * Only while the app is on screen (started): in the background Android does not
+ * let an app open the camera, and one it loses there would go out black. Tried again
+ * every second while it rings, because the camera permission may be granted from
+ * the dialog that is up at the same time.
+ *
+ * Leaving the ringing screen lets the camera go - unless it is leaving because the
+ * call was answered, in which case the call now owns it.
+ */
+@Composable
+private fun WarmCameraWhileRinging(callId: String, group: Boolean) {
+    val context = LocalContext.current
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val state by owner.lifecycle.currentStateAsState()
+    val onScreen = state.isAtLeast(Lifecycle.State.STARTED)
+
+    LaunchedEffect(callId, onScreen) {
+        if (!onScreen) {
+            if (CallCenter.answering != callId) CallEngine.releaseStaged()
+            return@LaunchedEffect
+        }
+        repeat(CAMERA_WARM_TRIES) {
+            val granted = androidx.core.content.ContextCompat.checkSelfPermission(
+                context, android.Manifest.permission.CAMERA
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (granted && CallEngine.prepareCamera(context, group)) return@LaunchedEffect
+            kotlinx.coroutines.delay(1_000)
+        }
+    }
+    DisposableEffect(callId) {
+        onDispose {
+            if (CallCenter.answering != callId) CallEngine.releaseStaged()
+        }
+    }
+}
+
+/** How many seconds a ringing call keeps trying to open the camera. */
+private const val CAMERA_WARM_TRIES = 30
 
 /**
  * Whether this route is one of the call screens.
@@ -390,7 +437,9 @@ fun IqApp(
     // Asked for while the call is already connecting, not before it. Waiting on a
     // dialog first would put a silence at the front of every call.
     if (live != null) CallPermissions()
-    LaunchedEffect(live?.id, live?.status) {
+    // Ringing for this person - not the same as the call's own status, in a group.
+    val ringingHere = CallCenter.ringingHere
+    LaunchedEffect(live?.id, live?.status, ringingHere) {
         val onCall = nav.current is Route.IncomingCall ||
             nav.current is Route.AudioCall ||
             nav.current is Route.VideoCall
@@ -406,7 +455,9 @@ fun IqApp(
          */
         val wanted: Route? = when {
             live == null -> null
-            live.isIncoming && live.status == CallStatus.RINGING -> Route.IncomingCall
+            // False from the moment it is answered here, confirmed or not: straight
+            // to the call screen, never back through the ringing one.
+            ringingHere -> Route.IncomingCall
             live.type == CallType.VIDEO -> Route.VideoCall
             else -> Route.AudioCall
         }
@@ -432,8 +483,9 @@ fun IqApp(
             nav.current == wanted -> Unit
 
             // Put aside on purpose, so it stays put aside. The bar at the top is
-            // what keeps it from being lost.
-            live != null && live.id == setAside && !onCall -> Unit
+            // what keeps it from being lost. Not while it rings: somebody who left
+            // a group call and is added back gets the same id, and has to be asked.
+            live != null && live.id == setAside && !onCall && !ringingHere -> Unit
 
             // Already on a call screen, so this is one becoming another: swapped,
             // not stacked. Pushing would leave the ringing screen underneath, and
@@ -650,7 +702,7 @@ fun IqApp(
     // comes back on. A ringing incoming call is not answered yet, so not held up.
     val atEar = live != null &&
         live.status != CallStatus.ENDED &&
-        !(live.isIncoming && live.status == CallStatus.RINGING) &&
+        !ringingHere &&
         live.type != CallType.VIDEO &&
         !hasPicture &&
         CallAudio.route == CallAudio.Route.EARPIECE
@@ -672,10 +724,8 @@ fun IqApp(
      * ringing to be answered is left out: that one belongs on a full screen or in a
      * notification, and a thumbnail of it offers no way to answer.
      */
-    LaunchedEffect(live?.id, live?.status, live?.isIncoming) {
-        CallWindow.inCall(
-            live != null && !(live.isIncoming && live.status == CallStatus.RINGING)
-        )
+    LaunchedEffect(live?.id, live?.status, ringingHere) {
+        CallWindow.inCall(live != null && !ringingHere)
     }
 
     DisposableEffect(Unit) {
@@ -794,8 +844,7 @@ fun IqApp(
      * progress to be returned to, it is a question waiting for an answer, and it has
      * a screen and a notification of its own to ask it with.
      */
-    val barUp = live != null && !minimisable && !CallWindow.inPip &&
-        !(live.isIncoming && live.status == CallStatus.RINGING)
+    val barUp = live != null && !minimisable && !CallWindow.inPip && !ringingHere
 
     /**
      * The strip above the screen, in space of its own.
@@ -1108,7 +1157,14 @@ fun IqApp(
                     knownPhoto = route.photo,
                     onBack = { nav.pop() },
                     onAudioCall = { CallCenter.start(context, it, CallType.AUDIO) },
-                    onVideoCall = { CallCenter.start(context, it, CallType.VIDEO) }
+                    onVideoCall = { CallCenter.start(context, it, CallType.VIDEO) },
+                    conversationId = route.conversationId.takeIf { it.isNotBlank() },
+                    onOpenShared = { message ->
+                        // Opened from that chat, so back is the chat - with the
+                        // message waiting there to be scrolled to.
+                        ThreadJump.request(route.conversationId, message)
+                        nav.pop()
+                    }
                 )
 
                 is Route.ThreadSearch -> ThreadSearchScreen(
@@ -1148,7 +1204,8 @@ fun IqApp(
                             Route.PersonProfile(
                                 uid = uid,
                                 name = known?.fullname.orEmpty(),
-                                photo = known?.profilePicture.orEmpty()
+                                photo = known?.profilePicture.orEmpty(),
+                                conversationId = route.conversationId
                             )
                         )
                     },
@@ -1158,10 +1215,17 @@ fun IqApp(
 
                 // All three end themselves through CallCenter; the effect above takes
                 // the screen away once there is no call left.
-                Route.IncomingCall -> IncomingCallScreen(
-                    onDecline = { CallCenter.decline(context) },
-                    onAccept = { CallCenter.accept(context) }
-                )
+                Route.IncomingCall -> {
+                    // A video call has its camera opened while it rings, so that
+                    // answering shows you at once.
+                    live?.takeIf { it.type == CallType.VIDEO }?.let {
+                        WarmCameraWhileRinging(it.id, it.isGroup)
+                    }
+                    IncomingCallScreen(
+                        onDecline = { CallCenter.decline(context) },
+                        onAccept = { CallCenter.accept(context) }
+                    )
+                }
 
                 // The window is a thumbnail, so what goes in it is not the call screen
                 // shrunk - it is a different, much smaller thing. That choice is made

@@ -1,5 +1,7 @@
 package com.iqsocial.iq_message.ui.screens
 
+import com.iqsocial.iq_message.data.analytics.Telemetry
+import com.iqsocial.iq_message.data.ads.RewardedAds
 import com.iqsocial.iq_message.ui.theme.Paper
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -176,9 +178,35 @@ fun RewardsScreen(
         attempt++
     }
 
+    // An ad loaded while the screen is being read, so a Collect tap can show it at
+    // once instead of after a few seconds of loading.
+    LaunchedEffect(Unit) { RewardedAds.preload(context) }
+
     /**
-     * Puts one completed slot's stars into the balance. Nothing goes in until this
-     * runs, which is what leaves room to show an ad first, here, once there is one.
+     * How long until stars can be collected again, counted down on the buttons.
+     *
+     * Five minutes from the last ad shown - which is also the moment of the last
+     * claim, since a claim needs a watched ad. Kept by [RewardedAds] on disk, so
+     * leaving the screen or the app does not reset it. [waitKey] restarts the count
+     * once a collect has been through an ad.
+     */
+    var waitMs by remember { mutableLongStateOf(RewardedAds.cooldownLeftMs(context)) }
+    var waitKey by remember { mutableIntStateOf(0) }
+    LaunchedEffect(waitKey) {
+        while (true) {
+            waitMs = RewardedAds.cooldownLeftMs(context)
+            if (waitMs == 0L) break
+            delay(1000)
+        }
+    }
+
+    /**
+     * Puts one completed slot's stars into the balance - after a rewarded ad.
+     *
+     * The ad comes first and has to be watched to the end; only then is the server
+     * asked to collect. Closed early, or with no ad to be had, nothing is collected
+     * and the button stays, so it can be tried again. The slot keeps until the
+     * day resets either way.
      */
     fun collect(uid: String) {
         val auth = token ?: return
@@ -186,10 +214,33 @@ fun RewardsScreen(
         collecting = uid
         note = null
         scope.launch {
-            val result = RewardsApi.collect(auth, uid)
-            if (result is ApiResult.Failure) note = result.message
+            val me = SessionStore(context).load()?.uid.orEmpty()
+            val outcome = RewardedAds.show(context, userId = me, customData = uid)
+            Telemetry.event("reward_ad_" + outcome.name.lowercase())
+            when (outcome) {
+                RewardedAds.Outcome.EARNED -> {
+                    val result = RewardsApi.collect(auth, uid)
+                    if (result is ApiResult.Failure) note = result.message
+                    reload()
+                }
+                RewardedAds.Outcome.DISMISSED ->
+                    note = "Watch the ad to the end to collect your stars."
+                RewardedAds.Outcome.UNAVAILABLE ->
+                    note = "No ad is available right now. Check your connection and try again."
+                RewardedAds.Outcome.FAILED_TO_SHOW ->
+                    note = "The ad could not be shown. Please try again."
+                RewardedAds.Outcome.COOLDOWN -> {
+                    // Rounded up, so it never says "0 minutes" while still waiting.
+                    val left = RewardedAds.cooldownLeftMs(context)
+                    val minutes = ((left + 59_999L) / 60_000L).coerceAtLeast(1L)
+                    note = "The next ad will be ready in about " +
+                        (if (minutes == 1L) "1 minute" else "$minutes minutes") +
+                        ". Collect your stars then."
+                }
+            }
             collecting = null
-            reload()
+            // An ad was (or may have been) shown: the countdown starts from it.
+            waitKey++
         }
     }
 
@@ -274,6 +325,7 @@ fun RewardsScreen(
                             lockLeftMs = lockLeftMs,
                             collecting = collecting != null &&
                                 collecting == state.special.person?.uid,
+                            waitMs = waitMs,
                             onCollect = { state.special.person?.uid?.let(::collect) },
                             onPick = { picking = true },
                             onClear = {
@@ -305,6 +357,7 @@ fun RewardsScreen(
                             liveMs = liveMs,
                             livePeer = state.live?.peerUid,
                             collecting = collecting == uid,
+                            waitMs = waitMs,
                             onCollect = { collect(uid) },
                             onClick = { onOpenChat(uid) }
                         )
@@ -612,6 +665,8 @@ private fun SpecialCard(
     /** How long the pick still holds; 0 once it can be changed. */
     lockLeftMs: Long,
     collecting: Boolean,
+    /** Time left before stars can be collected again; 0 when they can be now. */
+    waitMs: Long,
     onCollect: () -> Unit,
     onPick: () -> Unit,
     onClear: () -> Unit
@@ -661,14 +716,26 @@ private fun SpecialCard(
 
         if (special.readyToCollect) {
             Spacer(Modifier.height(d.gapMd))
-            Action(
-                label = if (collecting) "Collecting…" else "Collect ${special.stars} stars",
-                filled = true,
-                enabled = !collecting,
-                onClick = onCollect,
-                modifier = Modifier.fillMaxWidth(),
-                icon = IqIcons.Star
-            )
+            if (waitMs > 0L && !collecting) {
+                // The button waits, and says for how long.
+                Action(
+                    label = "Collect again in " + waitClock(waitMs),
+                    filled = true,
+                    enabled = false,
+                    onClick = {},
+                    modifier = Modifier.fillMaxWidth(),
+                    icon = IqIcons.Clock
+                )
+            } else {
+                Action(
+                    label = if (collecting) "Collecting…" else "Collect ${special.stars} stars",
+                    filled = true,
+                    enabled = !collecting,
+                    onClick = onCollect,
+                    modifier = Modifier.fillMaxWidth(),
+                    icon = IqIcons.Star
+                )
+            }
         }
 
         if (!special.canChangeToday) {
@@ -805,10 +872,42 @@ private fun StarAmount(stars: Int, tint: Color) {
     }
 }
 
-/** The button on a full slot's row. Small, because it shares the row with a name. */
+/** "4:59" - minutes and seconds, for the short wait between collects. */
+private fun waitClock(ms: Long): String {
+    val total = (ms + 999) / 1000
+    return "%d:%02d".format(total / 60, total % 60)
+}
+
+/**
+ * The button on a full slot's row. Small, because it shares the row with a name.
+ *
+ * While collecting has to wait it is a timer instead: a clock and the time left,
+ * not pressable.
+ */
 @Composable
-private fun CollectButton(stars: Int, busy: Boolean, onClick: () -> Unit) {
+private fun CollectButton(stars: Int, busy: Boolean, waitMs: Long, onClick: () -> Unit) {
     val d = IqTheme.dimens
+    if (waitMs > 0L && !busy) {
+        Row(
+            Modifier
+                .height(d.scaled(34))
+                .clip(CircleShape)
+                .background(Hairline)
+                .padding(horizontal = d.gapMd),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(IqIcons.Clock, null, Modifier.size(d.iconSm), tint = Crimson)
+            Spacer(Modifier.width(d.gapXs))
+            Text(
+                waitClock(waitMs),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = Crimson,
+                maxLines = 1
+            )
+        }
+        return
+    }
     Row(
         Modifier
             .height(d.scaled(34))
@@ -836,6 +935,7 @@ private fun SlotRow(
     liveMs: Long,
     livePeer: String?,
     collecting: Boolean,
+    waitMs: Long,
     onCollect: () -> Unit,
     onClick: () -> Unit
 ) {
@@ -855,7 +955,7 @@ private fun SlotRow(
             collected = slot.collectedAt > 0L
         ) {
             when {
-                slot.readyToCollect -> CollectButton(slot.stars, collecting, onCollect)
+                slot.readyToCollect -> CollectButton(slot.stars, collecting, waitMs, onCollect)
                 slot.stars > 0 -> StarAmount(
                     slot.stars,
                     if (slot.collectedAt > 0L) OnlineGreen else InkFaint

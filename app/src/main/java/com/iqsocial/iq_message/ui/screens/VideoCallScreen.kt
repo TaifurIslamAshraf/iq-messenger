@@ -54,6 +54,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import com.iqsocial.iq_message.data.call.CameraLook
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -191,6 +192,12 @@ fun VideoCallScreen(
         // come back as a clean bar rather than with a panel still unfolded.
         LaunchedEffect(chrome) { if (!chrome) looks = false }
 
+        // How tall the controls are, in pixels, so a group's grid can keep clear of
+        // them while they are up - see where the grid is drawn.
+        var headerTall by remember { mutableIntStateOf(0) }
+        var barTall by remember { mutableIntStateOf(0) }
+        var lightTall by remember { mutableIntStateOf(0) }
+
         // A tap on the small picture swaps the two: yourself big, them small, and
         // back again. Not while the screen is going out - the small card is then
         // the way to stop it - and not with several people, where there is no one
@@ -253,20 +260,43 @@ fun VideoCallScreen(
                     modifier = Modifier.align(Alignment.Center)
                 )
             } else if (swapped) {
-                // Swapped: your own camera fills the screen, mirrored as always.
+                // Swapped: your own camera fills the screen, mirrored only on the front lens.
                 CallVideo(
                     track = CallEngine.localVideo,
                     modifier = Modifier.fillMaxSize(),
-                    mirror = true
+                    mirror = CallEngine.frontCamera
                 )
             } else if (feeds.size > 1) {
                 // More than one other person, so there is no "their camera" to fill
                 // the screen with. Only one was ever drawn before - whichever the
                 // room listed first - and the rest were in the call unseen.
+                //
+                // While the controls are up the grid fits between them, as it does
+                // on a voice call: it fills the screen otherwise, and the bottom row
+                // - which is where you are, flip button and all - sat underneath the
+                // bar, where a press reached the bar instead. One picture can afford
+                // to run under the controls; a row of people cannot.
+                val density = LocalDensity.current
+                val bars = WindowInsets.systemBars
+                val above = with(density) { (bars.getTop(density) + headerTall).toDp() }
+                val below = with(density) { bars.getBottom(density).toDp() } +
+                    if (lightOffered) {
+                        // The light's own card stands above the bar.
+                        d.callEnd + d.callControl + d.gapXl +
+                            with(density) { lightTall.toDp() }
+                    } else {
+                        with(density) { barTall.toDp() }
+                    }
                 CallGrid(
                     feeds = feeds,
+                    // On a group call you are one of the tiles, not floating.
+                    me = me.takeIf { selfInGrid(feeds.size) },
                     modifier = Modifier
                         .fillMaxSize()
+                        .then(
+                            if (chrome) Modifier.padding(top = above, bottom = below)
+                            else Modifier
+                        )
                         .padding(d.gapXs)
                 )
             } else {
@@ -309,7 +339,10 @@ fun VideoCallScreen(
         // looks switched on and broken.
         val showSelf = CallEngine.cameraOn || CallEngine.screenSharing ||
             call?.type == CallType.VIDEO
-        if (showSelf) {
+        // Already a tile in the grid, so not a second time floating over it.
+        val selfTiled = !CallEngine.screenSharing && !swapped &&
+            selfInGrid(CallEngine.remoteFeeds.size)
+        if (showSelf && !selfTiled) {
             SelfView(
                 me = me,
                 peer = person,
@@ -345,6 +378,7 @@ fun VideoCallScreen(
                 Row(
                     Modifier
                         .fillMaxWidth()
+                        .onSizeChanged { headerTall = it.height }
                         .padding(
                             start = d.gutterTight,
                             // Kept clear of where the self-view starts, so a long
@@ -492,7 +526,11 @@ fun VideoCallScreen(
                     bottom = if (chrome) endBtn + ctrl + d.gapXl else d.gapXl
                 )
         ) {
-            RingLightControl(on = ringOn, onToggle = { ringOn = it })
+            RingLightControl(
+                on = ringOn,
+                onToggle = { ringOn = it },
+                modifier = Modifier.onSizeChanged { lightTall = it.height }
+            )
         }
 
         AnimatedVisibility(
@@ -505,6 +543,7 @@ fun VideoCallScreen(
         ) {
             Row(
                 Modifier
+                    .onSizeChanged { barTall = it.height }
                     .padding(start = d.gapMd, end = d.gapMd, bottom = d.gapXl)
                     .fillMaxWidth()
                     .widthIn(max = d.contentMaxWidth)
@@ -727,12 +766,13 @@ private fun BoxScope.SelfView(
             }
             return@Box
         }
-        // Mirrored, because this is the one picture that behaves like a mirror:
-        // you move left and the reflection moves left.
+        // Mirrored on the front camera, the one picture that behaves like a mirror:
+        // you move left and the reflection moves left. The back camera is shown as
+        // it is, or the world comes out reversed.
         CallVideo(
             track = CallEngine.localVideo,
             modifier = Modifier.fillMaxSize(),
-            mirror = true
+            mirror = CallEngine.frontCamera
         )
         // The flip button is a control, so it goes with the other controls.
         AnimatedVisibility(

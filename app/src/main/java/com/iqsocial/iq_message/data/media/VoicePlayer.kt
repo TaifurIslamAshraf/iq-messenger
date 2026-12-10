@@ -151,6 +151,22 @@ object VoicePlayer {
     }
 
     /**
+     * Moves to [fraction] of the way through, if this is the note that is sounding.
+     *
+     * [progress] is set at once rather than left to the next poll, so the wave is
+     * already where the finger left it and does not flick back for a moment first.
+     */
+    fun seek(messageId: String, fraction: Float) {
+        if (playingId != messageId) return
+        val sound = player ?: return
+        val total = sound.duration
+        if (total == C.TIME_UNSET || total <= 0) return
+        val to = fraction.coerceIn(0f, 1f)
+        sound.seekTo((total * to).toLong())
+        progress = to
+    }
+
+    /**
      * Starts the file, and says whether there is sound.
      *
      * Separate from [stop] because this runs *inside* the fetch, and calling `stop()`

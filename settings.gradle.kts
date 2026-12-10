@@ -31,6 +31,18 @@ dependencyResolutionManagement {
             url = uri("https://jitpack.io")
             content { includeGroup("com.github.davidliu") }
         }
+        // AdMob mediation: Pangle's and Mintegral's own SDKs are published only to
+        // their own repositories (the Google adapters that wrap them come from
+        // google()). Each is narrowed to its vendor's group, for the same reason as
+        // JitPack above.
+        maven {
+            url = uri("https://artifact.bytedance.com/repository/pangle/")
+            content { includeGroup("com.pangle.global") }
+        }
+        maven {
+            url = uri("https://dl-maven-android.mintegral.com/repository/mbridge_android_sdk_oversea/")
+            content { includeGroupByRegex("com\\.mbridge\\..*") }
+        }
     }
 }
 
