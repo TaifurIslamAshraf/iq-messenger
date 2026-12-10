@@ -1461,8 +1461,9 @@ fun ChatScreen(
     }
 
     // Nobody touches the screen while talking, and a screen that timed out would
-    // end the recording half way through a sentence - see below.
-    if (recording && heldRecording == null) KeepScreenOn()
+    // end the recording half way through a sentence - see below. The same goes for
+    // listening to one.
+    AwakeForVoice(recording = recording && heldRecording == null)
 
     // The app is left - home, another app, the screen locked - with the chat still
     // composed behind it. The microphone stops there and then. What was said is
@@ -1470,6 +1471,8 @@ fun ChatScreen(
     // coming back to it, and finds the bar waiting to send or delete.
     DisposableEffect(conversationId, lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
+            // What was being listened to stops too: nobody is in the chat to hear it.
+            if (event == Lifecycle.Event.ON_STOP) VoicePlayer.stop()
             if (event == Lifecycle.Event.ON_STOP && recorder.isRecording) {
                 val result = recorder.stop()
                 if (result == null) {
@@ -1496,6 +1499,9 @@ fun ChatScreen(
     // along with it - running on in the next chat, and sent to whoever that was.
     DisposableEffect(conversationId) {
         onDispose {
+            // And a voice message being played, or on its way down to be, belongs to
+            // the chat it was tapped in. It used to go on over whatever came next.
+            VoicePlayer.stop()
             recorder.cancel()
             heldRecording?.file?.delete()
             heldRecording = null
@@ -4529,6 +4535,18 @@ private fun TextBubble(
             }
         }
     }
+}
+
+/**
+ * Keeps the screen on while a voice message is recorded or played.
+ *
+ * Both stop when the app leaves the screen, and a screen timing out counts as that.
+ * A composable of its own so that a note starting or ending redraws this, and not
+ * the whole chat.
+ */
+@Composable
+private fun AwakeForVoice(recording: Boolean) {
+    if (recording || VoicePlayer.playingId != null) KeepScreenOn()
 }
 
 @Composable
