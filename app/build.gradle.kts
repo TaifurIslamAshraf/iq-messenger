@@ -58,6 +58,7 @@ val sentryCanUpload = sentryOrg != null && sentryProject != null && sentryToken 
  *     admob.appId=ca-app-pub-XXXXXXXXXXXXXXXX~YYYYYYYYYY
  *     admob.rewardedId=ca-app-pub-XXXXXXXXXXXXXXXX/ZZZZZZZZZZ
  *     admob.nativeId=ca-app-pub-XXXXXXXXXXXXXXXX/WWWWWWWWWW   (between reels)
+ *     admob.bannerId=ca-app-pub-XXXXXXXXXXXXXXXX/VVVVVVVVVV   (300x250 on a voice call)
  *
  * Debug builds always use Google's published test ids, whatever is set: tapping
  * your own live ads while testing is against AdMob policy and can get the account
@@ -67,11 +68,15 @@ val sentryCanUpload = sentryOrg != null && sentryProject != null && sentryToken 
 val admobTestAppId = "ca-app-pub-3940256099942544~3347511713"
 val admobTestRewardedId = "ca-app-pub-3940256099942544/5224354917"
 val admobTestNativeId = "ca-app-pub-3940256099942544/2247696110"
+val admobTestBannerId = "ca-app-pub-3940256099942544/6300978111"
 val admobAppId = sentrySetting("ADMOB_APP_ID", "admob.appId")
 val admobRewardedId = sentrySetting("ADMOB_REWARDED_ID", "admob.rewardedId")
 val admobNativeId = sentrySetting("ADMOB_NATIVE_ID", "admob.nativeId")
-if (admobAppId == null || admobRewardedId == null || admobNativeId == null) {
-    logger.warn("AdMob ids not set (admob.appId / admob.rewardedId / admob.nativeId): release builds will show test ads")
+val admobBannerId = sentrySetting("ADMOB_BANNER_ID", "admob.bannerId")
+if (admobAppId == null || admobRewardedId == null || admobNativeId == null ||
+    admobBannerId == null
+) {
+    logger.warn("AdMob ids not set (admob.appId / admob.rewardedId / admob.nativeId / admob.bannerId): release builds will show test ads")
 }
 
 android {
@@ -101,6 +106,9 @@ android {
         )
         buildConfigField(
             "String", "ADMOB_NATIVE_ID", "\"${admobNativeId ?: admobTestNativeId}\""
+        )
+        buildConfigField(
+            "String", "ADMOB_BANNER_ID", "\"${admobBannerId ?: admobTestBannerId}\""
         )
     }
 
@@ -190,6 +198,7 @@ android {
             manifestPlaceholders["admobAppId"] = admobTestAppId
             buildConfigField("String", "ADMOB_REWARDED_ID", "\"$admobTestRewardedId\"")
             buildConfigField("String", "ADMOB_NATIVE_ID", "\"$admobTestNativeId\"")
+            buildConfigField("String", "ADMOB_BANNER_ID", "\"$admobTestBannerId\"")
         }
     }
     compileOptions {
