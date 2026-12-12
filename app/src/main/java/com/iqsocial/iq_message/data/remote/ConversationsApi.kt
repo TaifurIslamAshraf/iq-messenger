@@ -66,6 +66,19 @@ object ConversationsApi {
             MessengerConfig.BASE_URL
         ).mapTo { }
 
+    /**
+     * Deletes the whole chat for both people: every message so far, whoever sent
+     * it. Both phones are told over the socket (`conversation:cleared`); the answer
+     * is the conversation as this account now sees it, with its [ChatConversation.clearedSeq].
+     */
+    suspend fun deleteForEveryone(token: String, id: String): ApiResult<ChatConversation> =
+        ApiClient.post(
+            "/v1/conversations/${Uri.encode(id)}/delete-for-everyone",
+            JSONObject(),
+            token,
+            MessengerConfig.BASE_URL
+        ).mapTo(ChatConversation::from)
+
     /** Opens the private conversation with a person, creating it the first time. */
     suspend fun open(token: String, uid: String): ApiResult<ChatConversation> =
         ApiClient.post(

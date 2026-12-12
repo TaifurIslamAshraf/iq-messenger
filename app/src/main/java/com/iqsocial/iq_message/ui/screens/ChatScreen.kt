@@ -163,6 +163,7 @@ import com.iqsocial.iq_message.data.profile.SettingsRepository
 import com.iqsocial.iq_message.data.profile.presenceLabel
 import com.iqsocial.iq_message.data.push.MessageNotifications
 import com.iqsocial.iq_message.data.remote.ApiResult
+import com.iqsocial.iq_message.data.remote.BlocksApi
 import com.iqsocial.iq_message.data.remote.ChatConversation
 import com.iqsocial.iq_message.data.remote.ChatMessage
 import com.iqsocial.iq_message.data.remote.ConversationAccess
@@ -688,6 +689,82 @@ fun ChatScreen(
     var askBusy by remember(conversationId) { mutableStateOf(false) }
     var askError by remember(conversationId) { mutableStateOf<String?>(null) }
 
+    /** The Block / Unblock confirmation, which also answers a call pressed while blocked. */
+    var blockOpen by remember(conversationId) { mutableStateOf(false) }
+    var blockBusy by remember(conversationId) { mutableStateOf(false) }
+    var blockError by remember(conversationId) { mutableStateOf<String?>(null) }
+
+    fun setBlocked(block: Boolean) {
+        val auth = token ?: return
+        val uid = peer?.uid?.takeIf { it.isNotBlank() } ?: return
+        if (blockBusy) return
+        blockBusy = true
+        blockError = null
+        scope.launch {
+            val r = if (block) BlocksApi.block(auth, uid) else BlocksApi.unblock(auth, uid)
+            when (r) {
+                is ApiResult.Success -> {
+                    remote = r.data
+                    blockOpen = false
+                    ChatRepository.invalidate()
+                }
+                is ApiResult.Failure -> blockError = r.message.ifBlank {
+                    if (block) "Couldn't block them." else "Couldn't unblock them."
+                }
+            }
+            blockBusy = false
+        }
+    }
+
+    /** "Delete all messages", for this account or for both people; asked each time. */
+    var deleteAllOpen by remember(conversationId) { mutableStateOf(false) }
+    var deleteBusy by remember(conversationId) { mutableStateOf(false) }
+    var deleteError by remember(conversationId) { mutableStateOf<String?>(null) }
+
+    fun deleteAll(forEveryone: Boolean) {
+        val auth = token ?: return
+        if (deleteBusy) return
+        deleteBusy = true
+        deleteError = null
+        scope.launch {
+            val cleared: Int? = if (forEveryone) {
+                when (val r = ConversationsApi.deleteForEveryone(auth, conversationId)) {
+                    is ApiResult.Success -> {
+                        remote = r.data
+                        r.data.clearedSeq
+                    }
+                    is ApiResult.Failure -> {
+                        deleteError = r.message.ifBlank { "Couldn't delete the messages." }
+                        null
+                    }
+                }
+            } else {
+                when (val r = ConversationsApi.deleteForMe(auth, conversationId)) {
+                    is ApiResult.Success -> {
+                        // The answer has no body; the conversation says how far it went.
+                        when (val c = ConversationsApi.get(auth, conversationId)) {
+                            is ApiResult.Success -> {
+                                remote = c.data
+                                c.data.clearedSeq
+                            }
+                            is ApiResult.Failure -> ChatMessages.highestSeq(context, conversationId)
+                        }
+                    }
+                    is ApiResult.Failure -> {
+                        deleteError = r.message.ifBlank { "Couldn't delete the messages." }
+                        null
+                    }
+                }
+            }
+            if (cleared != null) {
+                ChatMessages.forgetUpTo(context, conversationId, cleared)
+                ChatRepository.invalidate()
+                deleteAllOpen = false
+            }
+            deleteBusy = false
+        }
+    }
+
     fun askToCall() {
         val auth = token ?: return
         if (askBusy) return
@@ -740,6 +817,11 @@ fun ChatScreen(
      * Not now to. One still waiting is not sent again.
      */
     fun placeCall(video: Boolean) {
+        if (access.blocked) {
+            blockError = null
+            blockOpen = true
+            return
+        }
         if (access.canCall) {
             askingFor = null
             if (video) onVideoCall(person.id) else onAudioCall(person.id)
@@ -856,6 +938,8 @@ fun ChatScreen(
                 // A good answer is worth keeping for the next time this chat is
                 // opened, when the answer may be the thin one.
                 c.data.peer?.let { KnownPeople.remember(conversationId, it) }
+                // Deleted on another phone, or for everyone, while this one wasn't listening.
+                ChatMessages.forgetUpTo(context, conversationId, c.data.clearedSeq)
             }
             // Not an error worth a banner when there is something to show: the
             // header is filled, the thread is there, and the only thing missing is
@@ -918,8 +1002,10 @@ fun ChatScreen(
         // strength of what it last knew, so coming back reads the conversation again.
         if (wasDown) {
             wasDown = false
-            (ConversationsApi.get(auth, conversationId) as? ApiResult.Success)
-                ?.let { remote = it.data }
+            (ConversationsApi.get(auth, conversationId) as? ApiResult.Success)?.let {
+                remote = it.data
+                ChatMessages.forgetUpTo(context, conversationId, it.data.clearedSeq)
+            }
         }
         val lastSeq = ChatMessages.highestSeq(context, conversationId)
             .takeIf { it > 0 } ?: return@LaunchedEffect
@@ -982,6 +1068,18 @@ fun ChatScreen(
                 is ChatSocket.Event.AccessChanged -> {
                     if (event.conversationId == conversationId) {
                         remote = remote?.copy(access = event.access)
+                    }
+                }
+
+                // The whole chat was deleted for everyone, by either of you.
+                is ChatSocket.Event.Cleared -> {
+                    val auth = token
+                    if (event.conversationId == conversationId) {
+                        ChatMessages.forgetUpTo(context, conversationId, event.clearedSeq)
+                        if (auth != null) {
+                            (ConversationsApi.get(auth, conversationId) as? ApiResult.Success)
+                                ?.let { remote = it.data }
+                        }
                     }
                 }
 
@@ -1603,12 +1701,22 @@ fun ChatScreen(
                 permissionsFailed = callsFailed,
                 onAllowMessages = ::allowMessages,
                 onAllowCalls = ::allowCalls,
+                onBlock = peer?.uid?.takeIf { it.isNotBlank() && remote?.type != "group" }?.let {
+                    {
+                        blockError = null
+                        blockOpen = true
+                    }
+                },
+                onDeleteAll = {
+                    deleteError = null
+                    deleteAllOpen = true
+                },
                 canCall = access.canCall
             )
 
             // At the top, where it cannot be missed and does not cover the messages.
             // Writing back is allowed meanwhile: replying does not accept.
-            when (access.request) {
+            if (!access.blocked) when (access.request) {
                 RequestSide.INCOMING ->
                     MessageRequestBar(
                         name = person.name,
@@ -1790,7 +1898,16 @@ fun ChatScreen(
             }
 
 
-            if (!access.canSend) {
+            if (access.blocked) {
+                BlockedBar(
+                    name = person.name,
+                    busy = blockBusy,
+                    onUnblock = {
+                        blockError = null
+                        blockOpen = true
+                    }
+                )
+            } else if (!access.canSend) {
                 WaitingForAccept(person.name)
             } else Composer(
                 draft = draft,
@@ -2104,6 +2221,30 @@ fun ChatScreen(
                 permissionsOpen = false
                 callsFailed = false
             }
+        )
+    }
+
+    if (blockOpen) {
+        BlockDialog(
+            name = person.name,
+            blocked = access.blocked,
+            busy = blockBusy,
+            error = blockError,
+            onConfirm = { setBlocked(!access.blocked) },
+            onDismiss = { blockOpen = false }
+        )
+    }
+
+    if (deleteAllOpen) {
+        DeleteChatDialog(
+            name = person.name,
+            busy = deleteBusy,
+            error = deleteError,
+            onForMe = { deleteAll(forEveryone = false) },
+            forEveryone = if (remote?.type == "group") null else {
+                { deleteAll(forEveryone = true) }
+            },
+            onDismiss = { deleteAllOpen = false }
         )
     }
 
@@ -2468,6 +2609,42 @@ private fun WaitingForAccept(name: String) {
                 .fillMaxWidth()
                 .padding(horizontal = d.gutter, vertical = d.gapLg)
         )
+    }
+}
+
+/** Takes the composer's place while this account blocks the other person. */
+@Composable
+private fun BlockedBar(name: String, busy: Boolean, onUnblock: () -> Unit) {
+    val d = IqTheme.dimens
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(Paper)
+    ) {
+        HairlineDivider()
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = d.gutter, vertical = d.gapSm),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "You blocked $name",
+                style = MaterialTheme.typography.bodyMedium,
+                color = InkMuted,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                "Unblock",
+                style = MaterialTheme.typography.titleMedium,
+                color = if (busy) InkFaint else Crimson,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable(enabled = !busy, onClick = onUnblock)
+                    .padding(horizontal = d.gapMd, vertical = d.gapSm)
+            )
+        }
     }
 }
 
@@ -2882,6 +3059,9 @@ private fun ChatTopBar(
     permissionsFailed: Boolean = false,
     onAllowMessages: (Boolean) -> Unit = {},
     onAllowCalls: (Boolean) -> Unit = {},
+    /** Block, or unblock when [access] says blocked; null while who they are is unknown, and in a group. */
+    onBlock: (() -> Unit)? = null,
+    onDeleteAll: () -> Unit = {},
     /** Whether they let this phone call them; only changes what a screen reader hears. */
     canCall: Boolean = true
 ) {
@@ -2986,56 +3166,78 @@ private fun ChatTopBar(
                     // behind a "Permissions" item, so they are seen at a glance. The
                     // switches keep the menu open, so the change can be watched.
                     // (onPermissions still opens the full sheet; nothing calls it now.)
+                    //
+                    // Not while this account blocks them: the server keeps the switches
+                    // as they were, so they would say "can message you" of somebody who
+                    // can't. They come back with Unblock.
+                    if (!access.blocked) {
+                        HairlineDivider()
+                        val name = person.name
+                        val theirRequestWaits =
+                            access.request == RequestSide.INCOMING || access.request == RequestSide.REJECTED
+                        MenuSwitchItem(
+                            icon = IqIcons.ChatOutline,
+                            title = "Allow messages",
+                            detail = when {
+                                access.peerCanSend -> "$name can message you"
+                                theirRequestWaits -> "Turn on to accept their request"
+                                else -> "$name can't message you"
+                            },
+                            checked = access.peerCanSend,
+                            busy = messagesBusy,
+                            onChange = onAllowMessages
+                        )
+                        MenuSwitchItem(
+                            icon = IqIcons.Phone,
+                            title = "Allow calls",
+                            detail = if (access.peerCanCall) "$name can call you" else "$name can't call you",
+                            checked = access.peerCanCall,
+                            busy = callsBusy,
+                            onChange = onAllowCalls
+                        )
+                        // Their answer, not ours: shown, not switchable.
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(IqIcons.Videocam, null, tint = InkMuted) },
+                            text = {
+                                Column {
+                                    Text("Calling $name", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(
+                                        if (access.canCall) "$name lets you call them"
+                                        else "Not allowed yet. Tap call to ask.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (access.canCall) OnlineGreen else InkMuted
+                                    )
+                                }
+                            },
+                            onClick = { menuOpen = false }
+                        )
+                        if (permissionsFailed) {
+                            Text(
+                                "Couldn't save. Check your connection and try again.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Crimson,
+                                modifier = Modifier.padding(horizontal = d.gapLg, vertical = d.gapXs)
+                            )
+                        }
+                    }
                     HairlineDivider()
-                    val name = person.name
-                    val theirRequestWaits =
-                        access.request == RequestSide.INCOMING || access.request == RequestSide.REJECTED
-                    MenuSwitchItem(
-                        icon = IqIcons.ChatOutline,
-                        title = "Allow messages",
-                        detail = when {
-                            access.peerCanSend -> "$name can message you"
-                            theirRequestWaits -> "Turn on to accept their request"
-                            else -> "$name can't message you"
-                        },
-                        checked = access.peerCanSend,
-                        busy = messagesBusy,
-                        onChange = onAllowMessages
-                    )
-                    MenuSwitchItem(
-                        icon = IqIcons.Phone,
-                        title = "Allow calls",
-                        detail = if (access.peerCanCall) "$name can call you" else "$name can't call you",
-                        checked = access.peerCanCall,
-                        busy = callsBusy,
-                        onChange = onAllowCalls
-                    )
-                    // Their answer, not ours: shown, not switchable.
                     DropdownMenuItem(
-                        leadingIcon = { Icon(IqIcons.Videocam, null, tint = InkMuted) },
-                        text = {
-                            Column {
-                                Text("Calling $name", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(
-                                    if (access.canCall) "$name lets you call them"
-                                    else "Not allowed yet. Tap call to ask.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (access.canCall) OnlineGreen else InkMuted
-                                )
-                            }
-                        },
-                        onClick = { menuOpen = false }
+                        text = { Text("Delete all messages") },
+                        onClick = {
+                            menuOpen = false
+                            onDeleteAll()
+                        }
                     )
-                    if (permissionsFailed) {
-                        Text(
-                            "Couldn't save. Check your connection and try again.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Crimson,
-                            modifier = Modifier.padding(horizontal = d.gapLg, vertical = d.gapXs)
+                    onBlock?.let { block ->
+                        DropdownMenuItem(
+                            text = { Text(if (access.blocked) "Unblock" else "Block", color = Crimson) },
+                            onClick = {
+                                menuOpen = false
+                                block()
+                            }
                         )
                     }
                     onReport?.let { report ->
-                        HairlineDivider()
                         DropdownMenuItem(
                             text = { Text("Report", color = Crimson) },
                             onClick = {

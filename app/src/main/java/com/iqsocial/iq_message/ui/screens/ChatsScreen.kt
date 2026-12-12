@@ -66,6 +66,7 @@ import androidx.compose.ui.window.Dialog
 import com.iqsocial.iq_message.data.people.PeopleRepository
 import com.iqsocial.iq_message.data.Person
 import com.iqsocial.iq_message.data.auth.SessionStore
+import com.iqsocial.iq_message.data.chat.ChatMessages
 import com.iqsocial.iq_message.data.chat.ChatRepository
 import com.iqsocial.iq_message.data.profile.PresenceRepository
 import com.iqsocial.iq_message.data.reels.ReelsFeed
@@ -312,7 +313,13 @@ fun ChatsScreen(
                 },
                 onDelete = {
                     acting = null
-                    scope.launch { ChatRepository.delete(token, conversation.id) }
+                    scope.launch {
+                        // Read first: anything arriving meanwhile is past what was deleted.
+                        val upTo = ChatMessages.highestSeq(context, conversation.id)
+                        if (ChatRepository.delete(token, conversation.id) == null) {
+                            ChatMessages.forgetUpTo(context, conversation.id, upTo)
+                        }
+                    }
                 }
             )
         }

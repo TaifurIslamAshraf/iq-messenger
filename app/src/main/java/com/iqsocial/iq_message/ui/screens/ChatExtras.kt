@@ -1456,6 +1456,104 @@ fun CallPermissionDialog(
     )
 }
 
+/**
+ * Confirms blocking or unblocking [name]. They are never told either way, so the
+ * text says what changes for this account and nothing about what they will see.
+ */
+@Composable
+fun BlockDialog(
+    name: String,
+    blocked: Boolean,
+    busy: Boolean,
+    error: String?,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val first = name.substringBefore(" ").ifBlank { name }
+    val (title, body, action) = if (blocked) {
+        Triple(
+            "Unblock $first?",
+            "$first will be able to message and call you again. What they sent while blocked won't arrive.",
+            "Unblock"
+        )
+    } else {
+        Triple(
+            "Block $first?",
+            "Their messages and calls won't reach you, and they won't see when you're online. " +
+                "They won't be told. This only blocks them in IQ Message.",
+            "Block"
+        )
+    }
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        containerColor = Paper,
+        title = { Text(title, color = Ink) },
+        text = { Text(error ?: body, color = if (error != null) Crimson else InkMuted) },
+        confirmButton = {
+            if (busy) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(IqTheme.dimens.iconSm),
+                    color = Crimson,
+                    strokeWidth = IqTheme.dimens.scaled(2)
+                )
+            } else {
+                TextButton(onClick = onConfirm) {
+                    Text(if (error != null) "Try again" else action, color = Crimson)
+                }
+            }
+        },
+        dismissButton = if (busy) null else {
+            { TextButton(onClick = onDismiss) { Text("Cancel", color = InkMuted) } }
+        }
+    )
+}
+
+/**
+ * "Delete all messages": asks each time whether it is for this account only or
+ * for both people. [forEveryone] is null where that is not offered (a group).
+ */
+@Composable
+fun DeleteChatDialog(
+    name: String,
+    busy: Boolean,
+    error: String?,
+    onForMe: () -> Unit,
+    forEveryone: (() -> Unit)?,
+    onDismiss: () -> Unit
+) {
+    val first = name.substringBefore(" ").ifBlank { name }
+    val body = buildString {
+        append("Delete every message in this chat so far?")
+        if (forEveryone != null) {
+            append(" \"Delete for me\" removes them only from your phones. ")
+            append("\"Delete for everyone\" removes them for $first too, whoever sent them.")
+        }
+    }
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        containerColor = Paper,
+        title = { Text("Delete all messages?", color = Ink) },
+        text = { Text(error ?: body, color = if (error != null) Crimson else InkMuted) },
+        confirmButton = {
+            if (busy) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(IqTheme.dimens.iconSm),
+                    color = Crimson,
+                    strokeWidth = IqTheme.dimens.scaled(2)
+                )
+            } else {
+                Column(horizontalAlignment = Alignment.End) {
+                    forEveryone?.let { everyone ->
+                        TextButton(onClick = everyone) { Text("Delete for everyone", color = Crimson) }
+                    }
+                    TextButton(onClick = onForMe) { Text("Delete for me", color = Crimson) }
+                    TextButton(onClick = onDismiss) { Text("Cancel", color = InkMuted) }
+                }
+            }
+        }
+    )
+}
+
 @Composable
 private fun PermissionIcon(icon: androidx.compose.ui.graphics.vector.ImageVector) {
     val d = IqTheme.dimens

@@ -108,6 +108,10 @@ interface ChatDao {
     @Query("DELETE FROM messages WHERE clientId = :clientId")
     suspend fun dropMessage(clientId: String)
 
+    /** Everything the server has numbered up to [seq]; unsent messages have no seq and stay. */
+    @Query("DELETE FROM messages WHERE conversationId = :conversationId AND seq > 0 AND seq <= :seq")
+    suspend fun dropUpTo(conversationId: String, seq: Int)
+
     @Query("UPDATE messages SET sendState = :state WHERE clientId = :clientId")
     suspend fun setSendState(clientId: String, state: Int)
 
