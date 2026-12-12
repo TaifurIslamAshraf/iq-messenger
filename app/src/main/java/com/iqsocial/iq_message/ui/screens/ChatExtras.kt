@@ -1234,9 +1234,11 @@ private fun PeerAction(
 /**
  * What this one person may do: the chat's three-dot "Permissions".
  *
- * Both are per person and off for anyone new; nothing account-wide sits on top.
- * The switches are this phone's answers for them. The last line is their answer
- * for this phone, which only they can change.
+ * Both are per person. A chat between people (contacts or QR) starts with both
+ * on; with anyone else it starts with both off. Settings > Permissions chooses
+ * only that start - from then on these switches alone decide. They are this
+ * phone's answers for them. The last line is their answer for this phone, which
+ * only they can change.
  */
 @Composable
 fun PermissionsSheet(
@@ -1414,7 +1416,11 @@ fun CallPermissionDialog(
         error != null -> Triple("Couldn't ask $first", error, "Try again")
         !access.canSend -> Triple(
             "Can't ask yet",
-            "You can ask $first to allow calls once they accept your message request.",
+            if (access.request == RequestSide.OUTGOING) {
+                "You can ask $first to allow calls once they accept your message request."
+            } else {
+                "You can ask $first to allow calls once they allow your messages."
+            },
             null
         )
         asked?.pending == true -> Triple(

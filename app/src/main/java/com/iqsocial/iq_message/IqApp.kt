@@ -97,6 +97,7 @@ import com.iqsocial.iq_message.data.remote.ProfileImage
 import com.iqsocial.iq_message.ui.screens.ForgotPasswordScreen
 import com.iqsocial.iq_message.ui.screens.ImageCropScreen
 import com.iqsocial.iq_message.ui.screens.NotificationsScreen
+import com.iqsocial.iq_message.ui.screens.PermissionsSettingsScreen
 import com.iqsocial.iq_message.ui.screens.PrivacyScreen
 import com.iqsocial.iq_message.ui.screens.IncomingCallScreen
 import com.iqsocial.iq_message.ui.screens.LoginScreen
@@ -177,6 +178,9 @@ sealed interface Route {
     data object Privacy : Route
     data object Notifications : Route
 
+    /** Where new chats start: calls from this account's people, and message requests. */
+    data object Permissions : Route
+
     /** Asking for the account to be deleted. */
     data object DeleteAccount : Route
 
@@ -242,6 +246,7 @@ private fun screenName(route: Route, tab: HomeTab): String = when (route) {
     Route.Referrals -> "referrals"
     Route.Privacy -> "privacy"
     Route.Notifications -> "notification_settings"
+    Route.Permissions -> "permission_settings"
     Route.DeleteAccount -> "delete_account"
     is Route.CropPicture -> "crop_picture"
     is Route.PersonProfile -> "person_profile"
@@ -1060,6 +1065,7 @@ fun IqApp(
                         },
                         onPrivacy = { nav.push(Route.Privacy) },
                         onNotifications = { nav.push(Route.Notifications) },
+                        onPermissions = { nav.push(Route.Permissions) },
                         onLogOut = signOut,
                         onDeleteAccount = { nav.push(Route.DeleteAccount) }
                     )
@@ -1118,6 +1124,8 @@ fun IqApp(
                 Route.Referrals -> ReferralsScreen(onBack = { nav.pop() })
 
                 Route.Notifications -> NotificationsScreen(onBack = { nav.pop() })
+
+                Route.Permissions -> PermissionsSettingsScreen(onBack = { nav.pop() })
 
                 Route.DeleteAccount -> DeleteAccountScreen(
                     onBack = { nav.pop() },
@@ -1383,6 +1391,7 @@ private fun HomeShell(
     onCrop: (Uri, ProfileImage) -> Unit,
     onPrivacy: () -> Unit,
     onNotifications: () -> Unit,
+    onPermissions: () -> Unit,
     onLogOut: () -> Unit,
     onDeleteAccount: () -> Unit
 ) {
@@ -1445,7 +1454,8 @@ private fun HomeShell(
                     onReferrals = onReferrals,
                     onCrop = onCrop,
                     onPrivacy = onPrivacy,
-                    onNotifications = onNotifications
+                    onNotifications = onNotifications,
+                    onPermissions = onPermissions
                 )
             }
                     }

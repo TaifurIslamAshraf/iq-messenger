@@ -57,6 +57,14 @@ object SettingsRepository {
     val notifyOnScreenshot: Boolean
         get() = settings?.notifyOnScreenshot ?: true
 
+    /** Whether this account's people may call it in new chats. On until the server says otherwise. */
+    val allowCallsFromPeople: Boolean
+        get() = settings?.allowCallsFromPeople ?: true
+
+    /** Whether anybody else may send this account a message request in new chats. */
+    val allowMessageRequests: Boolean
+        get() = settings?.allowMessageRequests ?: true
+
     suspend fun load(token: String?) {
         // Not marked loaded without a token, for the reason in MeRepository.load:
         // a signed-out ask must not stand in for the signed-in fetch.
@@ -164,6 +172,37 @@ object SettingsRepository {
         if (notify == settings?.notifyOnScreenshot) return true
         saving = true
         val ok = when (val result = SettingsApi.setNotifyOnScreenshot(token, notify)) {
+            is ApiResult.Success -> {
+                settings = result.data
+                error = null
+                true
+            }
+            is ApiResult.Failure -> {
+                error = result.message
+                false
+            }
+        }
+        saving = false
+        return ok
+    }
+
+    /** Not optimistic either: the switch moves when the server has agreed. */
+    suspend fun setAllowCallsFromPeople(token: String?, allow: Boolean): Boolean =
+        if (allow == settings?.allowCallsFromPeople) true
+        else save(token) { SettingsApi.setAllowCallsFromPeople(it, allow) }
+
+    suspend fun setAllowMessageRequests(token: String?, allow: Boolean): Boolean =
+        if (allow == settings?.allowMessageRequests) true
+        else save(token) { SettingsApi.setAllowMessageRequests(it, allow) }
+
+    /** One change, held under [saving], keeping what the server says it became. */
+    private suspend fun save(
+        token: String?,
+        change: suspend (String) -> ApiResult<MessengerSettings>
+    ): Boolean {
+        if (token.isNullOrBlank()) return false
+        saving = true
+        val ok = when (val result = change(token)) {
             is ApiResult.Success -> {
                 settings = result.data
                 error = null

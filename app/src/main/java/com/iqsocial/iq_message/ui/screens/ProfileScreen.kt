@@ -128,7 +128,9 @@ fun ProfileScreen(
     /** A picture has been chosen; it is cropped before anything is uploaded. */
     onCrop: (Uri, ProfileImage) -> Unit = { _, _ -> },
     onPrivacy: () -> Unit = {},
-    onNotifications: () -> Unit = {}
+    onNotifications: () -> Unit = {},
+    /** Where new chats start: calls from this account's people, and message requests. */
+    onPermissions: () -> Unit = {}
 ) {
     SystemBarIcons(darkIcons = false)
     val d = IqTheme.dimens
@@ -342,9 +344,24 @@ fun ProfileScreen(
                         onClick = { blockedOpen = true }
                     ) { Icon(IqIcons.ChevronRight, null, Modifier.size(d.icon), tint = InkFaint) }
 
+                    SettingDivider()
+                    SettingRow(
+                        icon = IqIcons.Lock,
+                        iconTint = Color(0xFFE3F5E9),
+                        title = "Permissions",
+                        // One line: the row ellipsizes, so each half is kept short.
+                        subtitle = listOf(
+                            if (SettingsRepository.allowCallsFromPeople) "Calls: your people"
+                            else "Calls: ask first",
+                            if (SettingsRepository.allowMessageRequests) "Requests: on"
+                            else "Requests: off"
+                        ).joinToString(" \u00b7 "),
+                        onClick = onPermissions
+                    ) { Icon(IqIcons.ChevronRight, null, Modifier.size(d.icon), tint = InkFaint) }
+
                     // 'Who can message', hidden for now: the messenger does not enforce
-                    // it yet. Who can call has no account-wide setting at all - it is
-                    // answered per person, in each chat's three-dot Permissions.
+                    // it. Where new chats start is the Permissions row above; after that
+                    // each chat's three-dot Permissions decides.
                     if (PRIVACY_ROW_SHOWN) {
                         SettingDivider()
                         SettingRow(

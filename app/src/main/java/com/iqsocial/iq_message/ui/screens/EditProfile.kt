@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -39,6 +40,8 @@ import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDatePickerState
@@ -55,6 +58,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -555,6 +559,149 @@ fun NotificationsScreen(onBack: () -> Unit) {
                 Text(why, style = MaterialTheme.typography.bodyMedium, color = Crimson)
             }
         }
+    }
+}
+
+/**
+ * Where new chats start: whether this account's people may call it, and whether
+ * anybody else may send it a message request.
+ *
+ * Only the start. A chat that already exists has its own two switches in its
+ * three-dot Permissions, and those decide from then on - which the note at the
+ * foot says, so turning one of these off is not mistaken for closing every chat
+ * there is.
+ *
+ * Written the moment a switch is pressed, like the screens above, and not
+ * optimistic: the switch moves once the server has agreed.
+ */
+@Composable
+fun PermissionsSettingsScreen(onBack: () -> Unit) {
+    SystemBarIcons(darkIcons = true)
+    val d = IqTheme.dimens
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val session = remember { SessionStore(context) }
+    val scope = rememberCoroutineScope()
+
+    LaunchedEffect(Unit) {
+        if (!SettingsRepository.loaded) SettingsRepository.load(session.token)
+    }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(CanvasGrey)
+    ) {
+        ScreenHeader(title = "Permissions", onBack = onBack)
+
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = d.gutterTight)
+                .padding(top = d.gapMd, bottom = d.gapXl)
+                .navigationBarsPadding()
+        ) {
+            Text(
+                "Your people are everyone in your contacts on IQ Message and everyone " +
+                    "added by QR code, whichever of you added the other. Their messages " +
+                    "always come straight through.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = InkMuted
+            )
+
+            Spacer(Modifier.height(d.gapLg))
+            FieldLabel("Your people")
+            Spacer(Modifier.height(d.gapXs))
+            Card {
+                val on = SettingsRepository.allowCallsFromPeople
+                DefaultSwitch(
+                    icon = IqIcons.Phone,
+                    title = "Allow calls",
+                    detail = if (on) "Your people can call you, voice and video"
+                    else "Your people need your OK before they can call",
+                    checked = on,
+                    enabled = !SettingsRepository.saving
+                ) { want ->
+                    scope.launch { SettingsRepository.setAllowCallsFromPeople(session.token, want) }
+                }
+            }
+
+            Spacer(Modifier.height(d.gapLg))
+            FieldLabel("Everyone else")
+            Spacer(Modifier.height(d.gapXs))
+            Card {
+                val on = SettingsRepository.allowMessageRequests
+                DefaultSwitch(
+                    icon = IqIcons.ChatOutline,
+                    title = "Message requests",
+                    detail = if (on) "People you don't know can send you one message. You choose Accept or Reject"
+                    else "People you don't know can't message you until you allow them",
+                    checked = on,
+                    enabled = !SettingsRepository.saving
+                ) { want ->
+                    scope.launch { SettingsRepository.setAllowMessageRequests(session.token, want) }
+                }
+            }
+
+            Spacer(Modifier.height(d.gapSm))
+            Text(
+                "These apply to new chats. To change one person, open your chat with " +
+                    "them and choose Permissions in the menu.",
+                style = MaterialTheme.typography.bodySmall,
+                color = InkFaint
+            )
+
+            SettingsRepository.error?.let { why ->
+                Spacer(Modifier.height(d.gapMd))
+                Text(why, style = MaterialTheme.typography.bodyMedium, color = Crimson)
+            }
+        }
+    }
+}
+
+/** One switch in a card: the whole row toggles, so a press is handled once. */
+@Composable
+private fun DefaultSwitch(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    detail: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onChange: (Boolean) -> Unit
+) {
+    val d = IqTheme.dimens
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onChange)
+            .padding(horizontal = d.gapMd, vertical = d.gapMd),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier
+                .size(d.iconButton)
+                .clip(CircleShape)
+                .background(CrimsonTint),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(icon, null, Modifier.size(d.icon), tint = Crimson)
+        }
+        Spacer(Modifier.width(d.gapMd))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleMedium, color = Ink)
+            Text(detail, style = MaterialTheme.typography.bodySmall, color = InkMuted)
+        }
+        Spacer(Modifier.width(d.gapSm))
+        Switch(
+            checked = checked,
+            onCheckedChange = null,
+            enabled = enabled,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = Crimson,
+                checkedBorderColor = Crimson
+            )
+        )
     }
 }
 
