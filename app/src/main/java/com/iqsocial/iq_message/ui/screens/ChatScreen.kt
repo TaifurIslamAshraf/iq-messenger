@@ -129,6 +129,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import com.iqsocial.iq_message.data.people.PeopleRepository
 import com.iqsocial.iq_message.data.BubbleGroup
 import com.iqsocial.iq_message.data.DeliveryStatus
@@ -579,17 +580,35 @@ fun ChatScreen(
      * opened - thirty bubbles sliding and fading together, which reads as the
      * screen struggling rather than as anything arriving.
      *
-     * Filled once, from the first non-empty thread. Not cleared afterwards: a
-     * message that scrolls out of the window and back is not new, and treating it
-     * as new is the same mistake in a different place.
+     * Filled until the chat has finished opening - the store, and then the
+     * server's latest page on top of it - and not from the store alone. A message
+     * that came in while the chat was closed, and was fetched as it opened, is not
+     * arriving in front of anybody: it was already there when they came in, and it
+     * used to slide in as if it had just been sent.
+     *
+     * Only what turns up while the reader is looking plays its entrance. Anything
+     * landing while the app is in the background is counted as already here too,
+     * so coming back does not replay a row of arrivals nobody watched.
+     *
+     * Not cleared afterwards: a message that scrolls out of the window and back is
+     * not new, and treating it as new is the same mistake in a different place.
      */
     val alreadyHere = remember(conversationId) { mutableSetOf<String>() }
     var settled by remember(conversationId) { mutableStateOf(false) }
-    LaunchedEffect(conversationId, thread.size) {
-        if (!settled && thread.isNotEmpty()) {
-            thread.forEach { alreadyHere += it.clientId.ifBlank { it.id } }
-            settled = true
-        }
+    val viewLifecycle = LocalLifecycleOwner.current.lifecycle
+    val viewState by viewLifecycle.currentStateAsState()
+    val looking = viewState.isAtLeast(Lifecycle.State.RESUMED)
+    LaunchedEffect(conversationId, thread, looking) {
+        if (!settled || !looking) thread.forEach { alreadyHere += it.clientId.ifBlank { it.id } }
+    }
+    val latestThread by rememberUpdatedState(thread)
+    LaunchedEffect(conversationId, threadSettled) {
+        if (!threadSettled || settled) return@LaunchedEffect
+        // A moment for the page just written to come back out of the store: the
+        // write and the thread that reads it are a hop apart.
+        delay(OPENING_GRACE_MS)
+        latestThread.forEach { alreadyHere += it.clientId.ifBlank { it.id } }
+        settled = true
     }
     var preview by remember(conversationId) { mutableStateOf<LinkPreview?>(null) }
     var previewDismissed by remember(conversationId) { mutableStateOf<String?>(null) }
@@ -1503,6 +1522,9 @@ fun ChatScreen(
             micPermission.launch(Manifest.permission.RECORD_AUDIO)
             return
         }
+        // A voice message playing stops first: the microphone would record it, and
+        // nobody can listen and talk at once.
+        VoicePlayer.stop()
         if (recorder.start()) {
             recording = true
             recordingPaused = false
@@ -3583,6 +3605,12 @@ private fun UploadQueue.Outgoing.toBubble(): Message = Message(
  * acknowledgement that takes its time stops reading as one.
  */
 private const val ENTER_MS = 180
+
+/**
+ * How long after the chat has opened a message still counts as one that was
+ * already there: the time it takes the last page written to reach the screen.
+ */
+private const val OPENING_GRACE_MS = 600L
 
 /** How far a landing bubble rises, in pixels. A nudge, not a flight. */
 private const val ENTER_RISE_PX = 28f

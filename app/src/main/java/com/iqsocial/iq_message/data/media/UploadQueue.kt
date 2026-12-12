@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateListOf
 import com.iqsocial.iq_message.data.auth.SessionStore
 import com.iqsocial.iq_message.data.chat.ChatRepository
 import com.iqsocial.iq_message.data.chat.Outbox
+import com.iqsocial.iq_message.data.chat.OutboxWork
 import com.iqsocial.iq_message.data.local.ChatStore
 import com.iqsocial.iq_message.data.local.UploadRow
 import com.iqsocial.iq_message.data.remote.ApiResult
@@ -230,6 +231,7 @@ object UploadQueue {
             hd = hd
         ))
         replies[clientId] = replyToId
+        OutboxWork.scheduleFor(context)
         scope.launch {
             if (hold(context, clientId, conversationId, uri, kind, aspect, hd, replyToId)) {
                 run(context, token, clientId)
@@ -266,6 +268,9 @@ object UploadQueue {
             waveform = waveform
         ))
         replies[clientId] = replyToId
+        // The system is told there is something to send, so that it goes on going
+        // once the app is closed or the screen is off - see [finishRunning].
+        OutboxWork.scheduleFor(context)
         scope.launch {
             // Measured from the clip itself when the microphone would not say how
             // loud it was. Several phones return nothing from `maxAmplitude` - this
@@ -429,6 +434,26 @@ object UploadQueue {
             run(app, token, row.clientId)
         }
     }
+
+    /**
+     * Waits for the uploads that are going to finish, for the background worker.
+     *
+     * This is what lets a send outlive the app. An upload runs in this process, and a
+     * process that is not on screen is frozen by Android within seconds - the screen
+     * going off is enough - or killed outright when the app is swiped away. A voice
+     * note sent and then pocketed stopped where it was, and went only when the app
+     * was next opened. A worker that is still running keeps the process awake and
+     * allowed on the network, so the worker waits here until the last byte is up.
+     * Killed all the same, the system runs it again, and [resumeNow] starts over from
+     * the stored row.
+     */
+    suspend fun finishRunning(limitMs: Long = FINISH_LIMIT_MS) {
+        val until = System.currentTimeMillis() + limitMs
+        while (running.isNotEmpty() && System.currentTimeMillis() < until) delay(500)
+    }
+
+    /** Whether anything is still going up after [finishRunning] gave up waiting. */
+    fun stillSending(): Boolean = running.isNotEmpty()
 
     /**
      * Drops the placeholder once the message itself exists.
@@ -724,4 +749,10 @@ object UploadQueue {
 
     /** The longest wait between tries, however many there have been. */
     private const val RETRY_MAX_MS = 60_000L
+
+    /**
+     * The longest the worker waits on uploads: under the ten minutes the system gives
+     * a worker, so it ends on its own terms and asks for another go.
+     */
+    private const val FINISH_LIMIT_MS = 8 * 60_000L
 }

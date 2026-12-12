@@ -103,6 +103,12 @@ object SocketAlerts {
     private val peers = java.util.Collections.synchronizedMap(mutableMapOf<String, ChatPerson>())
 
     private suspend fun announce(context: Context, message: ChatMessage) {
+        // Kept, whichever chat it is for - so opening that chat from the
+        // notification finds it already in the thread, rather than fetching it then
+        // and sliding it in as though it had just arrived. The open chat stores it
+        // too; the store is keyed, so the second write lands on the first.
+        runCatching { ChatMessages.store(context, message) }
+
         val session = SessionStore(context)
         val myUid = session.load()?.uid.orEmpty()
 

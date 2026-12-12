@@ -11,7 +11,10 @@ import com.google.firebase.messaging.RemoteMessage
 import com.iqsocial.iq_message.R
 import com.iqsocial.iq_message.data.auth.SessionStore
 import com.iqsocial.iq_message.data.call.CallCenter
+import com.iqsocial.iq_message.data.chat.ChatMessages
 import com.iqsocial.iq_message.data.chat.ChatRepository
+import com.iqsocial.iq_message.data.remote.ApiResult
+import com.iqsocial.iq_message.data.remote.MessagesApi
 import com.iqsocial.iq_message.data.chat.OpenChat
 import com.iqsocial.iq_message.data.media.RemoteImage
 import com.iqsocial.iq_message.data.privacy.ScreenshotAlerts
@@ -169,6 +172,23 @@ class IqMessagingService : FirebaseMessagingService() {
             scope.launch { ConversationsApi.markDelivered(token, conversationId, seq) }
         }
 
+        // The message itself, into this phone's copy of the chat - so tapping the
+        // notification opens a thread it is already in, even with no signal by then.
+        // Fetched rather than taken from the push: the push leaves out whatever the
+        // preview setting hides, and that copy would be a blank message. Everything
+        // after what is held comes with it, in case an earlier push went missing.
+        //
+        // Waited for, briefly: the service may be stopped once this method returns.
+        // A fetch that runs over carries on in the background, and the chat fetches
+        // it anyway when it is opened.
+        if (!token.isNullOrBlank() && conversationId.isNotBlank()) {
+            runBlocking {
+                withTimeoutOrNull(STORE_WAIT_MS) {
+                    scope.async { keepNewMessages(token, conversationId) }.await()
+                }
+            }
+        }
+
         // The badge and the chat list both come from the server; this only says they
         // are out of date - said without emptying them, so a list on screen is not
         // blanked while the new one is on its way.
@@ -268,6 +288,17 @@ class IqMessagingService : FirebaseMessagingService() {
                         ?: labelFor(body.string("type"), preview)
                 )
             }
+        }
+    }
+
+    /** Everything after the newest message held for [conversationId], stored. */
+    private suspend fun keepNewMessages(token: String, conversationId: String) {
+        runCatching {
+            val held = ChatMessages.highestSeq(applicationContext, conversationId)
+            // A chat never opened here has nothing to count on from: its latest page.
+            val page = if (held > 0) MessagesApi.since(token, conversationId, held)
+            else MessagesApi.history(token, conversationId)
+            if (page is ApiResult.Success) ChatMessages.store(applicationContext, page.data.items)
         }
     }
 
@@ -371,6 +402,9 @@ class IqMessagingService : FirebaseMessagingService() {
 
         /** How long a push waits to learn who sent it, when it did not say. */
         private const val LOOKUP_WAIT_MS = 3_000L
+
+        /** How long a push waits for its message to be fetched and kept. */
+        private const val STORE_WAIT_MS = 4_000L
 
         /**
          * Creates both channels if they are not there.
