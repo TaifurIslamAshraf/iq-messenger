@@ -3,7 +3,6 @@ package com.iqsocial.iq_message.ui.screens
 import android.app.KeyguardManager
 import android.content.Context
 import android.hardware.display.DisplayManager
-import android.os.SystemClock
 import android.util.Log
 import android.view.Display
 import androidx.compose.foundation.layout.Box
@@ -35,7 +34,7 @@ val CALL_BANNER_WIDTH = 300.dp
 val CALL_BANNER_HEIGHT = 250.dp
 
 /**
- * A 300x250 banner on a voice call, and a new ad in it every minute.
+ * A 300x250 banner on a voice call.
  *
  * Shown only where AdMob allows it and someone can see it:
  *
@@ -43,12 +42,13 @@ val CALL_BANNER_HEIGHT = 250.dp
  *   over the lock screen, and ads there are against AdMob's rules. The banner is
  *   taken away while the phone is locked and comes back once it is unlocked.
  * - **Not with the screen off.** Held to the ear, the proximity sensor blanks the
- *   screen; an ad asked for then is one nobody sees, so the next one waits for the
- *   screen to come back on.
+ *   screen; an ad asked for then is one nobody sees, so it waits for the screen to
+ *   come back on.
  * - **Not while the app is in the background**, for the same reason.
  *
- * The minute is counted here rather than set in AdMob, so the ad unit's own
- * refresh in the AdMob console should be off: both at once would refresh twice.
+ * One ad per showing; nothing here asks for another. Whether it changes during the
+ * call is the ad unit's refresh setting in the AdMob console, which the SDK runs
+ * itself and pauses while the banner cannot be seen.
  */
 @Composable
 fun CallBanner(modifier: Modifier = Modifier) {
@@ -86,20 +86,13 @@ fun CallBanner(modifier: Modifier = Modifier) {
     // Paused with the app, as the SDK asks, so nothing is counted while away.
     LaunchedEffect(view, inFront) { if (inFront) view.resume() else view.pause() }
 
-    // The first ad as soon as it can be seen, then a fresh one each minute after
-    // the last - but only into a screen that is on and in front of somebody. A
-    // minute that runs out while the phone is at an ear waits for it to come away.
-    var lastAt by remember { mutableStateOf(0L) }
+    // Asked for once, as soon as it can be seen: into a screen that is on and in
+    // front of somebody. A call answered at the ear waits for the phone to come
+    // away from it.
     LaunchedEffect(view) {
-        while (true) {
-            val due = lastAt == 0L || SystemClock.elapsedRealtime() - lastAt >= REFRESH_MS
-            if (due && screenOn && inFrontNow(lifecycle) && !locked(context)) {
-                runCatching { view.loadAd(AdRequest.Builder().build()) }
-                    .onFailure { Log.w(TAG, "Could not ask for a call banner", it) }
-                lastAt = SystemClock.elapsedRealtime()
-            }
-            delay(1_000)
-        }
+        while (!(screenOn && inFrontNow(lifecycle) && !locked(context))) delay(1_000)
+        runCatching { view.loadAd(AdRequest.Builder().build()) }
+            .onFailure { Log.w(TAG, "Could not ask for a call banner", it) }
     }
 
     Box(modifier.size(CALL_BANNER_WIDTH, CALL_BANNER_HEIGHT)) {
@@ -120,6 +113,3 @@ private fun displayOn(context: Context): Boolean =
         ?.getDisplay(Display.DEFAULT_DISPLAY)?.state == Display.STATE_ON
 
 private const val TAG = "CallBanner"
-
-/** A new ad every minute. */
-private const val REFRESH_MS = 60_000L
