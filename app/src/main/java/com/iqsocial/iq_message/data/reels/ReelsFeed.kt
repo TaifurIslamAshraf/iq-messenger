@@ -29,7 +29,10 @@ object ReelsFeed {
         private set
 
     private var cursor: String? = null
-    private var ended = false
+
+    /** The server has said there are no more: its last page came with no cursor. */
+    var ended by mutableStateOf(false)
+        private set
     private var fetchedAt = 0L
 
     /**
@@ -75,15 +78,35 @@ object ReelsFeed {
         val next = cursor ?: return
         loading = true
         try {
-            when (val r = ReelsApi.feed(token, next)) {
-                is ApiResult.Success -> {
-                    val seen = reels.mapTo(HashSet()) { it.id }
-                    val fresh = r.data.items.filter { seen.add(it.id) }
-                    if (fresh.isNotEmpty()) reels = reels + fresh
-                    cursor = r.data.nextCursor
-                    ended = cursor == null
+            var page: String? = next
+            // On through a page that brings nothing new - every reel on it already
+            // here, or none with a video to play. Stopping there left the feed the
+            // same length, and the viewer, waiting for it to grow, waited for good.
+            repeat(EMPTY_PAGES_SKIPPED) {
+                val at = page ?: return@repeat
+                when (val r = ReelsApi.feed(token, at)) {
+                    is ApiResult.Success -> {
+                        val seen = reels.mapTo(HashSet()) { it.id }
+                        val fresh = r.data.items.filter { seen.add(it.id) }
+                        cursor = r.data.nextCursor
+                        ended = cursor == null
+                        Log.i(
+                            TAG,
+                            "next page: ${r.data.items.size} reels, ${fresh.size} new, " +
+                                "${reels.size + fresh.size} in all" +
+                                if (ended) ", and that is the end of the feed" else ""
+                        )
+                        if (fresh.isNotEmpty()) {
+                            reels = reels + fresh
+                            return
+                        }
+                        page = cursor
+                    }
+                    is ApiResult.Failure -> {
+                        Log.w(TAG, describe("next page", r))
+                        return
+                    }
                 }
-                is ApiResult.Failure -> Log.w(TAG, describe("next page", r))
             }
         } finally {
             loading = false
@@ -106,6 +129,9 @@ object ReelsFeed {
     }
 
     private const val TAG = "ReelsFeed"
+
+    /** How many pages in a row with nothing new are gone through before giving up. */
+    private const val EMPTY_PAGES_SKIPPED = 4
 
     /** How long a loaded feed is good for before the strip asks again. */
     private const val FRESH_MS = 5 * 60 * 1000L

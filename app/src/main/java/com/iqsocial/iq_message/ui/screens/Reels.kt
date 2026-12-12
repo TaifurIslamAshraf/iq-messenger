@@ -88,6 +88,7 @@ import com.iqsocial.iq_message.ui.icons.IqIcons
 import com.iqsocial.iq_message.ui.theme.Ink
 import com.iqsocial.iq_message.ui.theme.IqTheme
 import com.iqsocial.iq_message.ui.theme.SystemBarIcons
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /* ========================================================================= */
@@ -338,8 +339,21 @@ fun ReelsScreen(
             is FeedPage.Sponsored -> session.pause()
         }
 
-        // No thumbnails fetched ahead: the viewer does not show them.
-        if (page.index >= reels.size - 4) ReelsFeed.loadMore(token)
+    }
+
+    // More reels while the end is near, and again until they come.
+    //
+    // It used to ask once, as a page settled. If another load was going on at that
+    // moment the ask was dropped, and so was one that failed for want of signal -
+    // and with nothing left to settle on there was no second ask: the feed stopped
+    // at the reel the reader was on. Now it keeps asking, a few seconds apart,
+    // until there are reels enough ahead or the server says it has no more.
+    LaunchedEffect(here?.index) {
+        val at = here?.index ?: return@LaunchedEffect
+        while (at >= ReelsFeed.reels.size - LOAD_WHEN_WITHIN && !ReelsFeed.ended) {
+            ReelsFeed.loadMore(token)
+            if (at >= ReelsFeed.reels.size - LOAD_WHEN_WITHIN) delay(LOAD_RETRY_MS)
+        }
     }
 
     // The next ad, asked for a few reels before it is due: late enough to be fresh
@@ -458,6 +472,12 @@ private const val REELS_PER_AD = 5
 
 /** How many reels before it is due the next ad is asked for. */
 private const val ASK_AHEAD = 3
+
+/** The next reels are fetched once the reader is this close to the last one. */
+private const val LOAD_WHEN_WITHIN = 4
+
+/** The wait before asking again, when asking did not bring more reels. */
+private const val LOAD_RETRY_MS = 3_000L
 
 @OptIn(UnstableApi::class)
 @Composable
