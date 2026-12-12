@@ -75,14 +75,30 @@ data class MessengerSettings(
      */
     val allowScreenshot: Boolean,
     /** Whether this account is told when somebody screenshots it. */
-    val notifyOnScreenshot: Boolean
+    val notifyOnScreenshot: Boolean,
+    /**
+     * Whether this account's people may call it in chats started from now on.
+     *
+     * People are everyone in the contacts or added by QR code, whichever of the two
+     * added the other. Chats that already exist keep their own switch, in each
+     * chat's Permissions.
+     */
+    val allowCallsFromPeople: Boolean = true,
+    /**
+     * Whether somebody who is not among this account's people may send one message
+     * request in a chat started from now on. Off, they cannot write at all until
+     * they are allowed in that chat's Permissions.
+     */
+    val allowMessageRequests: Boolean = true
 ) {
     companion object {
         fun from(json: JSONObject): MessengerSettings = MessengerSettings(
             notificationPreview = NotificationPreview.from(json.string("notification_preview")),
             showActiveStatus = json.optBoolean("show_active_status", true),
             allowScreenshot = json.optBoolean("allow_screenshot", true),
-            notifyOnScreenshot = json.optBoolean("notify_on_screenshot", true)
+            notifyOnScreenshot = json.optBoolean("notify_on_screenshot", true),
+            allowCallsFromPeople = json.optBoolean("allow_calls_from_people", true),
+            allowMessageRequests = json.optBoolean("allow_message_requests", true)
         )
     }
 }
@@ -164,6 +180,20 @@ object SettingsApi {
         notify: Boolean
     ): ApiResult<MessengerSettings> =
         patch(token, JSONObject().put("notify_on_screenshot", notify))
+
+    /** Whether this account's people may call it in new chats. */
+    suspend fun setAllowCallsFromPeople(
+        token: String,
+        allow: Boolean
+    ): ApiResult<MessengerSettings> =
+        patch(token, JSONObject().put("allow_calls_from_people", allow))
+
+    /** Whether anybody else may send this account a message request in new chats. */
+    suspend fun setAllowMessageRequests(
+        token: String,
+        allow: Boolean
+    ): ApiResult<MessengerSettings> =
+        patch(token, JSONObject().put("allow_message_requests", allow))
 
     /**
      * Tells the server this phone just screenshotted [uid].

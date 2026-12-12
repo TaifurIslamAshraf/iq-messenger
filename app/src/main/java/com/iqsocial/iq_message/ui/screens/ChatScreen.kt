@@ -1930,7 +1930,7 @@ fun ChatScreen(
                     }
                 )
             } else if (!access.canSend) {
-                WaitingForAccept(person.name)
+                WaitingForAccept(person.name, asked = access.request == RequestSide.OUTGOING)
             } else Composer(
                 draft = draft,
                 emojiOpen = emojiOpen,
@@ -2608,13 +2608,15 @@ private fun RequestButton(
 }
 
 /**
- * Takes the composer's place while this account's one message waits to be accepted.
+ * Takes the composer's place while this account may not write.
  *
- * The same text whether the request is pending or was rejected: the requester is
- * never told which, so nothing here may give it away.
+ * [asked]: its one message waits to be accepted - the same text whether the request
+ * is pending or was rejected, since the requester is never told which. Otherwise
+ * nothing was sent: the other person takes no message requests, or turned this
+ * account's messages off. Which of the two is not said either.
  */
 @Composable
-private fun WaitingForAccept(name: String) {
+private fun WaitingForAccept(name: String, asked: Boolean) {
     val d = IqTheme.dimens
     Column(
         Modifier
@@ -2623,7 +2625,8 @@ private fun WaitingForAccept(name: String) {
     ) {
         HairlineDivider()
         Text(
-            "Waiting for $name to accept your message request",
+            if (asked) "Waiting for $name to accept your message request"
+            else "You can't message $name until they allow it",
             style = MaterialTheme.typography.bodyMedium,
             color = InkMuted,
             textAlign = TextAlign.Center,
