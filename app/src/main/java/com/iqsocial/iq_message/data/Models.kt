@@ -37,7 +37,7 @@ data class Person(
             .joinToString("") { it.first().uppercase() }
 }
 
-enum class MessageKind { TEXT, VOICE, CALL, CALL_REQUEST }
+enum class MessageKind { TEXT, VOICE, CALL, CALL_REQUEST, REQUEST_ACCEPTED }
 
 /**
  * What a call message in the thread has to say for itself.

@@ -34,6 +34,7 @@ import com.iqsocial.iq_message.data.call.CallPipActions
 import com.iqsocial.iq_message.data.call.CallWindow
 import com.iqsocial.iq_message.data.privacy.ScreenshotWatcher
 import com.iqsocial.iq_message.data.privacy.ScreenshotWitness
+import com.iqsocial.iq_message.data.push.InviteAlerts
 import com.iqsocial.iq_message.data.push.IqMessagingService
 import com.iqsocial.iq_message.data.push.NotificationActions
 import com.iqsocial.iq_message.ui.theme.IQMessageTheme
@@ -59,6 +60,9 @@ class MainActivity : ComponentActivity() {
      */
     private val openCall = mutableStateOf(false)
 
+    /** Whether the tap that brought us here was on a chat request's notification. */
+    private val openRequests = mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Analytics and Crashlytics, told who is signed in before anything else runs.
@@ -68,6 +72,7 @@ class MainActivity : ComponentActivity() {
         RewardedAds.init(this)
         opened.value = conversationOf(intent)
         openCall.value = intent?.getBooleanExtra(EXTRA_OPEN_CALL, false) == true
+        openRequests.value = isInvite(intent)
         answerIfAsked(intent)
         // Transparent bars; each screen sets its own icon contrast via SystemBarIcons.
         val transparent = android.graphics.Color.TRANSPARENT
@@ -81,7 +86,9 @@ class MainActivity : ComponentActivity() {
                     openConversation = opened.value,
                     onConversationOpened = { opened.value = null },
                     openCall = openCall.value,
-                    onCallOpened = { openCall.value = false }
+                    onCallOpened = { openCall.value = false },
+                    openRequests = openRequests.value,
+                    onRequestsOpened = { openRequests.value = false }
                 )
             }
         }
@@ -129,6 +136,7 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         opened.value = conversationOf(intent)
         openCall.value = intent.getBooleanExtra(EXTRA_OPEN_CALL, false)
+        openRequests.value = isInvite(intent)
         answerIfAsked(intent)
     }
 
@@ -195,6 +203,10 @@ class MainActivity : ComponentActivity() {
         intent.removeExtra(NotificationActions.EXTRA_ANSWER)
         CallCenter.accept(applicationContext)
     }
+
+    /** A chat request's notification, drawn by Android or by [InviteAlerts]: open the Requests box. */
+    private fun isInvite(intent: Intent?): Boolean =
+        intent?.getStringExtra(IqMessagingService.EXTRA_EVENT) == InviteAlerts.EVENT
 
     /**
      * The conversation a tapped notification is about.

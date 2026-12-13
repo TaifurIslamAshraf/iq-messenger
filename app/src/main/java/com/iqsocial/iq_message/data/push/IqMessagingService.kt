@@ -12,6 +12,7 @@ import com.iqsocial.iq_message.R
 import com.iqsocial.iq_message.data.auth.SessionStore
 import com.iqsocial.iq_message.data.call.CallCenter
 import com.iqsocial.iq_message.data.chat.ChatRepository
+import com.iqsocial.iq_message.data.chat.Invites
 import com.iqsocial.iq_message.data.chat.OpenChat
 import com.iqsocial.iq_message.data.media.RemoteImage
 import com.iqsocial.iq_message.data.privacy.ScreenshotAlerts
@@ -143,6 +144,14 @@ class IqMessagingService : FirebaseMessagingService() {
             // that this reader asked to be told; see [ScreenshotAlerts].
             "profile:screenshot" -> scope.launch {
                 runCatching { ScreenshotAlerts.live(applicationContext, payload) }
+            }
+
+            // A chat request from IQ Social. Android drew it if the app was away;
+            // here the app is in front, so it is drawn by [InviteAlerts] and the
+            // Requests box is read again.
+            "invite:new" -> {
+                Invites.invalidate()
+                scope.launch { runCatching { InviteAlerts.show(applicationContext, payload) } }
             }
 
             // Somebody else got there first, or it is over. Either way this phone

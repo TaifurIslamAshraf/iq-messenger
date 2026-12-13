@@ -59,6 +59,7 @@ import com.iqsocial.iq_message.data.chat.Outbox
 import com.iqsocial.iq_message.data.chat.OutboxWork
 import com.iqsocial.iq_message.data.chat.ChatRepository
 import com.iqsocial.iq_message.data.chat.KnownPeople
+import com.iqsocial.iq_message.data.chat.Invites
 import com.iqsocial.iq_message.data.contacts.ContactsRepository
 import com.iqsocial.iq_message.data.people.PeopleRepository
 import com.iqsocial.iq_message.data.media.MediaCache
@@ -99,6 +100,7 @@ import com.iqsocial.iq_message.ui.screens.ImageCropScreen
 import com.iqsocial.iq_message.ui.screens.NotificationsScreen
 import com.iqsocial.iq_message.ui.screens.PermissionsSettingsScreen
 import com.iqsocial.iq_message.ui.screens.PrivacyScreen
+import com.iqsocial.iq_message.ui.screens.RequestsScreen
 import com.iqsocial.iq_message.ui.screens.IncomingCallScreen
 import com.iqsocial.iq_message.ui.screens.LoginScreen
 import com.iqsocial.iq_message.ui.screens.OngoingCallBar
@@ -181,6 +183,9 @@ sealed interface Route {
     /** Where new chats start: calls from this account's people, and message requests. */
     data object Permissions : Route
 
+    /** Chat requests from IQ Social waiting for this account. */
+    data object Requests : Route
+
     /** Asking for the account to be deleted. */
     data object DeleteAccount : Route
 
@@ -247,6 +252,7 @@ private fun screenName(route: Route, tab: HomeTab): String = when (route) {
     Route.Privacy -> "privacy"
     Route.Notifications -> "notification_settings"
     Route.Permissions -> "permission_settings"
+    Route.Requests -> "requests"
     Route.DeleteAccount -> "delete_account"
     is Route.CropPicture -> "crop_picture"
     is Route.PersonProfile -> "person_profile"
@@ -364,7 +370,11 @@ fun IqApp(
     /** Set when the running call's notification was tapped. */
     openCall: Boolean = false,
     /** Called once the call screen is up, for the same reason. */
-    onCallOpened: () -> Unit = {}
+    onCallOpened: () -> Unit = {},
+    /** Set when a chat request's notification was tapped. */
+    openRequests: Boolean = false,
+    /** Called once the Requests box is up, for the same reason. */
+    onRequestsOpened: () -> Unit = {}
 ) {
     // A stored token skips straight past the auth screens on relaunch.
     val auth = rememberAuthRepository()
@@ -666,6 +676,13 @@ fun IqApp(
         onConversationOpened()
     }
 
+    /** A chat request's notification was tapped: the Requests box, while signed in. */
+    LaunchedEffect(openRequests) {
+        if (!openRequests) return@LaunchedEffect
+        if (auth.isSignedIn() && nav.current != Route.Requests) nav.push(Route.Requests)
+        onRequestsOpened()
+    }
+
     /**
      * The running call's notification was tapped: show the call.
      *
@@ -935,6 +952,7 @@ fun IqApp(
             VoiceWaveforms.clear()
             UploadQueue.clear(context)
             KnownPeople.clear()
+            Invites.clear()
             ChatHeads.clear()
             ReelsFeed.clear()
             ChatSocket.disconnect()
@@ -1045,6 +1063,7 @@ fun IqApp(
                         tab = tab,
                         onTabChange = { tab = it },
                         onOpenChat = { nav.push(Route.Chat(it)) },
+                        onOpenRequests = { nav.push(Route.Requests) },
                         // Placing a call is not navigation: the call puts its own screen
                         // up once the server has one, through the effect above.
                         onAudioCall = { CallCenter.start(context, it, CallType.AUDIO) },
@@ -1126,6 +1145,10 @@ fun IqApp(
                 Route.Notifications -> NotificationsScreen(onBack = { nav.pop() })
 
                 Route.Permissions -> PermissionsSettingsScreen(onBack = { nav.pop() })
+                Route.Requests -> RequestsScreen(
+                    onBack = { nav.pop() },
+                    onOpenChat = { nav.push(Route.Chat(it)) }
+                )
 
                 Route.DeleteAccount -> DeleteAccountScreen(
                     onBack = { nav.pop() },
@@ -1380,6 +1403,7 @@ private fun HomeShell(
     tab: HomeTab,
     onTabChange: (HomeTab) -> Unit,
     onOpenChat: (String) -> Unit,
+    onOpenRequests: () -> Unit,
     onAudioCall: (String) -> Unit,
     onVideoCall: (String) -> Unit,
     onNewMessage: () -> Unit,
@@ -1428,6 +1452,7 @@ private fun HomeShell(
             when (t) {
                 HomeTab.Chats -> ChatsScreen(
                     onOpenChat = onOpenChat,
+                    onOpenRequests = onOpenRequests,
                     onNewMessage = onNewMessage,
                     onOpenReel = onOpenReel,
                     onSearch = onSearch
