@@ -104,8 +104,8 @@ class VoiceRecorder(private val context: Context) {
     fun start(): Boolean {
         if (recorder != null || busyElsewhere) return false
         // Opus where the phone can record it (Android 10 and later), as WhatsApp
-        // does: about 180 KB a minute against the 470 KB AAC at 64 kbps came to,
-        // and clearer speech at that size. Older phones cannot record Opus, so they
+        // does: about 120 KB a minute at 16 kbps, against the 470 KB AAC at 64 kbps
+        // came to, and clearer speech at that size. Older phones cannot record Opus, so they
         // record AAC - at a voice note's rate, not a song's.
         val opus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
         val file = File(
@@ -256,8 +256,13 @@ class VoiceRecorder(private val context: Context) {
         /** A ceiling so a long recording cannot grow without bound. */
         private const val MAX_SAMPLES = 2_000
 
-        /** Opus for speech, as WhatsApp sends it. */
-        private const val OPUS_BITRATE = 24_000
+        /**
+         * Opus for speech, as WhatsApp sends it.
+         *
+         * 16 kbps, down from 24: a third smaller, and for a voice - not music -
+         * the difference is hard to hear. Below this it starts to sound muffled.
+         */
+        private const val OPUS_BITRATE = 16_000
 
         /** AAC on phones that cannot record Opus. */
         private const val AAC_BITRATE = 32_000

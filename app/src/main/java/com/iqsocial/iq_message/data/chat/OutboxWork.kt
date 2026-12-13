@@ -93,7 +93,13 @@ class OutboxWorker(
             ChatMessages.recoverInterrupted(app)
             Outbox.drainNow(app)
             UploadQueue.resumeNow(app, token)
-            Result.success()
+            // Not done while a photo or a voice note is still going up - including
+            // one started in the app a moment before it was closed. Returning now
+            // would let the system freeze the process with it half sent.
+            UploadQueue.finishRunning()
+            // A finished upload has just become a message waiting to go.
+            Outbox.drainNow(app)
+            if (UploadQueue.stillSending()) Result.retry() else Result.success()
         }.getOrElse {
             // Asking to be run again rather than reporting failure. Anything that
             // got this far is a message somebody wrote, and the queue has already

@@ -265,7 +265,20 @@ fun AudioCallScreen(
             // Hidden until it has an ad to show: its View button led nowhere.
             if (SPONSORED_CARD_SHOWN) SponsoredCard(Modifier.padding(horizontal = d.gutter))
 
-            Spacer(Modifier.weight(1f))
+            // The room between the caller and the controls, with a 300x250 ad in it
+            // once the call is up - and only where the whole of it fits with a
+            // clear gap above the end button, so a thumb going for the button
+            // cannot land on the ad. Otherwise the room stays empty, as before.
+            BoxWithConstraints(
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
+                val fits = maxHeight >= CALL_BANNER_HEIGHT + d.gapXl * 2 &&
+                    maxWidth >= CALL_BANNER_WIDTH
+                if (fits && CallEngine.connected) CallBanner()
+            }
             }
 
             /*
