@@ -93,6 +93,8 @@
     <queries>
         <package android:name="com.iqama.newsocial" />
         <provider android:authorities="com.iqama.newsocial.messengerconnect" />
+        <!-- So the system names Google Play as IQ Social's installer when it was (MainAppAccount.fromPlay). -->
+        <package android:name="com.android.vending" />
     </queries>
 
     <application
