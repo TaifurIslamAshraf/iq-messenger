@@ -2335,6 +2335,7 @@ private fun ChatMessage.toBubble(
     kind = when {
         call != null -> MessageKind.CALL
         type == "call_request" -> MessageKind.CALL_REQUEST
+        type == "request_accepted" -> MessageKind.REQUEST_ACCEPTED
         type == "voice" -> MessageKind.VOICE
         else -> MessageKind.TEXT
     },
@@ -3863,7 +3864,8 @@ private fun MessageRow(
 ) {
     val d = IqTheme.dimens
     // The swipe answers a message, and a call - or a request for one - is not one.
-    val canReply = message.kind != MessageKind.CALL && message.kind != MessageKind.CALL_REQUEST
+    val canReply = message.kind != MessageKind.CALL && message.kind != MessageKind.CALL_REQUEST &&
+        message.kind != MessageKind.REQUEST_ACCEPTED
     val endsRun = message.group == BubbleGroup.SINGLE || message.group == BubbleGroup.LAST
     val startsRun = message.group == BubbleGroup.SINGLE || message.group == BubbleGroup.FIRST
     val density = LocalDensity.current
@@ -4120,6 +4122,12 @@ private fun MessageRow(
                                 CallBubble(
                                     message = message,
                                     onCallBack = { video -> onCallBack(video) },
+                                    onLongPress = { onLongPress(marks.bubbleInRoot()) }
+                                )
+                            message.kind == MessageKind.REQUEST_ACCEPTED ->
+                                RequestAcceptedBubble(
+                                    message = message,
+                                    name = peer.name,
                                     onLongPress = { onLongPress(marks.bubbleInRoot()) }
                                 )
                             message.kind == MessageKind.CALL_REQUEST ->
@@ -4646,6 +4654,47 @@ private fun CallRequestBubble(
                 RequestChoice("Not now", Color.White, Ink, busy, Modifier.weight(1f), onDecline, onLongPress)
                 RequestChoice("Allow", Crimson, Color.White, busy, Modifier.weight(1f), onAllow, onLongPress)
             }
+        }
+    }
+}
+
+/**
+ * Left in the chat by whoever accepted a chat request from IQ Social: the moment
+ * the two of them could start writing here.
+ */
+@Composable
+private fun RequestAcceptedBubble(message: Message, name: String, onLongPress: () -> Unit = {}) {
+    val d = IqTheme.dimens
+    val first = name.substringBefore(" ").ifBlank { name }
+    val shape = BubbleShape(fromMe = message.fromMe, radius = d.scaled(20), group = message.group)
+    Row(
+        Modifier
+            .widthIn(max = d.contentMaxWidth)
+            .wrapContentWidth(if (message.fromMe) Alignment.End else Alignment.Start)
+            .clip(shape)
+            .background(FieldGrey)
+            .pointerInput(Unit) { detectTapGestures(onLongPress = { onLongPress() }) }
+            .padding(d.gapMd),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier
+                .size(d.avatarSm)
+                .clip(CircleShape)
+                .background(Paper),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(IqIcons.PersonAdd, null, Modifier.size(d.iconSm), tint = Crimson)
+        }
+        Spacer(Modifier.width(d.gapSm))
+        Column {
+            Text(
+                if (message.fromMe) "You accepted $first's chat request" else "$first accepted your chat request",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = Ink
+            )
+            Text("From IQ Social · say hi", style = MaterialTheme.typography.bodyMedium, color = InkMuted)
         }
     }
 }

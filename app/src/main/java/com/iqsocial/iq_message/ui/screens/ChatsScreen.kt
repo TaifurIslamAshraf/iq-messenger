@@ -65,6 +65,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.iqsocial.iq_message.data.people.PeopleRepository
 import com.iqsocial.iq_message.data.Person
+import com.iqsocial.iq_message.data.chat.Invites
 import com.iqsocial.iq_message.data.auth.SessionStore
 import com.iqsocial.iq_message.data.chat.ChatMessages
 import com.iqsocial.iq_message.data.chat.ChatRepository
@@ -101,6 +102,8 @@ import kotlinx.coroutines.launch
 fun ChatsScreen(
     onOpenChat: (String) -> Unit,
     onNewMessage: () -> Unit,
+    /** The Requests box (chat requests from IQ Social). Null hides its row, as in the floating window. */
+    onOpenRequests: (() -> Unit)? = null,
     /** A reel in the strip was tapped; the index is its place in [ReelsFeed]. */
     /** Null hides the strip, as in the floating window, where a reel has nowhere to open. */
     onOpenReel: ((Int) -> Unit)? = null,
@@ -138,6 +141,11 @@ fun ChatsScreen(
         // conversations rather than a spinner over nothing.
         ChatRepository.open(context, token)
         ChatRepository.refreshUnread(token)
+    }
+
+    // The Requests box's row: read with the list, and again when one arrives.
+    LaunchedEffect(token, refresh, Invites.version) {
+        if (onOpenRequests != null) Invites.refresh(token)
     }
 
     // Searching has its own screen now - see ChatSearchScreen. This list is only
@@ -258,6 +266,10 @@ fun ChatsScreen(
                 if (onOpenReel != null) item(key = "reels") {
                     Spacer(Modifier.height(d.gapMd))
                     ReelsStrip(onOpen = onOpenReel)
+                }
+
+                if (onOpenRequests != null && !archived && Invites.total > 0) item(key = "requests") {
+                    RequestsRow(onClick = onOpenRequests)
                 }
 
                 if (rows.isEmpty() && ChatRepository.loaded) {
@@ -638,6 +650,71 @@ internal fun ConversationRow(
                 }
             }
         }
+    }
+}
+
+/**
+ * The way into the Requests box, above the chats while any request waits: the
+ * newest sender's face, who is asking, and how many.
+ */
+@Composable
+private fun RequestsRow(onClick: () -> Unit) {
+    val d = IqTheme.dimens
+    val newest = Invites.items.firstOrNull()?.from
+    val total = Invites.total
+    val first = newest?.fullname?.substringBefore(" ")?.ifBlank { null }
+    val who = when {
+        first == null -> if (total == 1) "1 person wants" else "$total people want"
+        total <= 1 -> "$first wants"
+        else -> "$first and ${if (total >= 99) "others" else "${total - 1} more"} want"
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = d.gapSm, vertical = d.gapXs / 2)
+            .clip(RoundedCornerShape(d.radiusLg))
+            .background(CrimsonTint.copy(alpha = 0.42f))
+            .clickable(onClick = onClick)
+            .heightIn(min = 64.dp)
+            .padding(horizontal = d.gapMd, vertical = d.gapMd),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (newest != null) {
+            Avatar(
+                person = Person(id = newest.uid, name = newest.fullname, handle = "", photo = newest.profilePicture),
+                size = d.avatarLg
+            )
+        } else {
+            Box(
+                Modifier
+                    .size(d.avatarLg)
+                    .clip(CircleShape)
+                    .background(Paper),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(IqIcons.PersonAdd, null, Modifier.size(d.icon), tint = Crimson)
+            }
+        }
+        Spacer(Modifier.width(d.gapMd))
+        Column(Modifier.weight(1f)) {
+            Text(
+                "Requests",
+                style = MaterialTheme.typography.titleLarge.let { it.copy(fontSize = it.fontSize * 0.94f) },
+                color = Ink,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
+            )
+            Spacer(Modifier.height(d.scaled(3)))
+            Text(
+                "$who to chat · from IQ Social",
+                style = MaterialTheme.typography.bodyLarge.let { it.copy(fontSize = it.fontSize * 0.95f) },
+                color = Ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Spacer(Modifier.width(d.gapSm))
+        UnreadBadge(total)
     }
 }
 

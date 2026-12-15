@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+        Debug builds only: replaces src/main's list. Since 2026-12-08 this app is signed with iq-message-upload.jks
+        in debug too (signing.storeFile in local.properties), so it no longer shares IQ Social's debug key and the
+        "same key" check fails against an IQ Social started with `flutter run`. This is the SHA-256 of the Android
+        debug key (~/.android/debug.keystore) on the machine that builds both apps. Another machine has its own debug
+        key: add its SHA-256 here. Never put a debug key in src/main: release builds would trust it.
+        IQ Social from Google Play needs nothing here (MainAppAccount.fromPlay).
+    -->
+    <string-array name="iq_social_certs" translatable="false">
+        <item>DD:E6:3C:EB:F0:F6:59:C3:3F:36:07:F8:4C:D3:92:7E:68:97:63:5D:B2:00:AE:EA:3E:C6:8A:15:C0:81:B3:12</item>
+    </string-array>
+</resources>

@@ -2,6 +2,7 @@ package com.iqsocial.iq_message.data.remote
 
 import android.util.Log
 import com.iqsocial.iq_message.data.call.CallCenter
+import com.iqsocial.iq_message.data.chat.Invites
 import com.iqsocial.iq_message.data.profile.PresenceRepository
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -181,6 +182,13 @@ object ChatSocket {
             // both post under the notification's own id. See [ScreenshotAlerts].
             on("profile:screenshot") { args ->
                 args.firstObject()?.let { _events.tryEmit(Event.ScreenshotSeen(it)) }
+            }
+
+            // Chat requests from IQ Social: one arrived (its push draws the notice),
+            // or one was answered on another phone.
+            on("invite:new") { Invites.invalidate() }
+            on("invite:answered") { args ->
+                args.firstObject()?.optString("id")?.takeIf { it.isNotBlank() }?.let(Invites::answeredElsewhere)
             }
 
             on("call:accepted") { args -> callState(args) }

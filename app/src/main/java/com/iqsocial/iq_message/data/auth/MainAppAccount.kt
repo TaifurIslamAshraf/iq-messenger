@@ -12,8 +12,8 @@ import java.security.MessageDigest
  *
  * When someone is, the login screen offers to continue as them: one tap takes that app's token and trades it for a
  * Messenger session (`POST /v1/auth/connect`). The other app answers only the real Messenger, and this side asks only
- * the real IQ Social - same package, signed with this app's key or with one in `R.array.iq_social_certs` - so a look-
- * alike app cannot hand over an account of its choosing.
+ * the real IQ Social - same package, and installed by Google Play, signed with this app's key, or signed with one in
+ * `R.array.iq_social_certs` - so a look-alike app cannot hand over an account of its choosing.
  *
  * Both calls read another app's provider: run them off the main thread.
  */
@@ -49,6 +49,7 @@ object MainAppAccount {
         val owner = runCatching { pm.resolveContentProvider(AUTHORITY, 0)?.packageName }.getOrNull()
         if (owner != PACKAGE) return false
         if (pm.checkSignatures(context.packageName, PACKAGE) == PackageManager.SIGNATURE_MATCH) return true
+        if (fromPlay(pm)) return true
         val allowed = context.resources.getStringArray(R.array.iq_social_certs)
             .map { it.replace(":", "").trim().lowercase() }
             .filter { it.length == 64 }
@@ -63,6 +64,24 @@ object MainAppAccount {
             }
         }.getOrDefault(false)
     }
+
+    /**
+     * Installed by Google Play. Play hands out [PACKAGE] only from IQ Social's own listing, so this is the real app
+     * whatever key Play signed it with - no fingerprint needed. An app can't claim Play as its installer: from Android
+     * 11 the system records who really started the install, and before that it refuses an installer name that isn't
+     * the caller's own.
+     */
+    private fun fromPlay(pm: PackageManager): Boolean = runCatching {
+        val installer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            pm.getInstallSourceInfo(PACKAGE).initiatingPackageName
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getInstallerPackageName(PACKAGE)
+        }
+        installer == PLAY_STORE
+    }.getOrDefault(false)
+
+    private const val PLAY_STORE = "com.android.vending"
 
     private fun hexBytes(hex: String): ByteArray =
         ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
