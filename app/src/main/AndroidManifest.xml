@@ -41,10 +41,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
-    <!-- FOREGROUND_SERVICE_SPECIAL_USE was here, for HeadsService (floating chat
-         heads). Removed while the heads are off (ChatHeads.ENABLED = false), so the
-         app does not need a Play Console special-use declaration. Put it back if
-         the heads are turned on, or the service cannot become foreground. -->
+    <!-- For chatheads.ChatHeadService, which holds the process up while a chat
+         head floats. Needs the special-use declaration in the Play Console. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
     <!-- Needed to see a Bluetooth headset at all from Android 12. Without it the
          device list simply comes back without it, so a call would route to the
@@ -219,6 +218,47 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keeps floating chat heads and their chat panel on
                     screen while the app is not in front" />
+        </service>
+
+        <!-- The chat a head opens, over whatever app is in front. Its own task and
+             kept out of recents, so it never brings the main app forward or leaves
+             a second copy of it behind. -->
+        <activity
+            android:name=".chatheads.FloatingChatActivity"
+            android:exported="false"
+            android:taskAffinity="${applicationId}.floatingchat"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@style/Theme.IQMessage.FloatingChat" />
+
+        <!-- The hint card over Android's "Display over other apps" page, started
+             together with it. A task of its own so it never joins the settings
+             app's or ours. -->
+        <activity
+            android:name=".chatheads.OverlayGuideActivity"
+            android:exported="false"
+            android:taskAffinity="${applicationId}.overlayguide"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@style/Theme.IQMessage.FloatingChat" />
+
+        <!-- Installs chat heads' foreground tracking as the process starts. Answers
+             no queries. -->
+        <provider
+            android:name=".chatheads.ChatHeadsInit"
+            android:authorities="${applicationId}.chatheadsinit"
+            android:exported="false" />
+
+        <!-- Chat heads (chatheads package): runs only while the reader's switch is
+             on, overlay permission is granted and a head is up. -->
+        <service
+            android:name=".chatheads.ChatHeadService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps user-enabled floating chat heads on screen over other apps so the user can open and reply to conversations" />
         </service>
 
         <!-- Replying and liking from the shade. Not exported: only this app's own

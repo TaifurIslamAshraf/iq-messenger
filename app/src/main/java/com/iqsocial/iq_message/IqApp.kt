@@ -383,6 +383,10 @@ fun IqApp(
     // The app is one activity, so Firebase cannot see screens by itself.
     LaunchedEffect(nav.current, tab) {
         Telemetry.screen(screenName(nav.current, tab))
+        // Chat heads stay hidden on the home tab (chatheads.InAppScreen).
+        com.iqsocial.iq_message.chatheads.InAppScreen.setHome(
+            nav.current == Route.Home && tab == HomeTab.Chats
+        )
     }
     // Photos survive eviction from memory here, so scrolling back to one does not
     // fetch it again.
@@ -936,6 +940,10 @@ fun IqApp(
             UploadQueue.clear(context)
             KnownPeople.clear()
             ChatHeads.clear()
+            runCatching {
+                com.iqsocial.iq_message.chatheads.ChatHeadStateManager.clear()
+                com.iqsocial.iq_message.chatheads.ChatHeadService.stop(context)
+            }
             ReelsFeed.clear()
             ChatSocket.disconnect()
             SocketAlerts.stop()

@@ -554,6 +554,7 @@ fun NotificationsScreen(onBack: () -> Unit) {
                 }
             }
 
+
             SettingsRepository.error?.let { why ->
                 Spacer(Modifier.height(d.gapMd))
                 Text(why, style = MaterialTheme.typography.bodyMedium, color = Crimson)

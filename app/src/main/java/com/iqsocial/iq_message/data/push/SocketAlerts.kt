@@ -172,6 +172,17 @@ object SocketAlerts {
         val headInstead =
             ChatHeads.allowed(context) && !OpenChat.isOpen(message.conversationId)
 
+        // Chat heads (chatheads package): with the switch on and the screen on,
+        // the new head is the announcement and makes the sound itself, so the
+        // notification below is left out. Screen off: both. See ChatHeadHooks.
+        val headShown = com.iqsocial.iq_message.chatheads.ChatHeadHooks.onIncoming(
+            context,
+            conversationId = message.conversationId,
+            title = if (hide) anonymous else peer?.fullname.orEmpty().ifBlank { anonymous },
+            avatarUrl = if (hide) null else peer?.profilePicture,
+            text = bodyFor(message, preview)
+        )
+
         if (headInstead) {
             ChatHeads.show(
                 context,
@@ -184,7 +195,7 @@ object SocketAlerts {
             )
             // And what it says, beside the head, for a moment.
             ChatHeads.preview(context, message.conversationId, bodyFor(message, preview))
-        } else {
+        } else if (!headShown) {
             MessageNotifications.show(
                 context = context,
                 conversationId = message.conversationId,

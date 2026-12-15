@@ -243,7 +243,19 @@ class IqMessagingService : FirebaseMessagingService() {
             val headInstead = ChatHeads.allowed(applicationContext) &&
                 !OpenChat.isOpen(conversationId)
 
-            if (!headInstead) MessageNotifications.show(
+            // Chat heads (chatheads package): with the switch on and the screen on,
+            // the new head is the announcement and makes the sound itself, so the
+            // notification is left out. Screen off: both. See ChatHeadHooks.
+            val headShown = com.iqsocial.iq_message.chatheads.ChatHeadHooks.onIncoming(
+                applicationContext,
+                conversationId = conversationId,
+                title = who,
+                avatarUrl = faceUrl,
+                text = text.takeIf { it.isNotBlank() }
+                    ?: labelFor(body.string("type"), preview)
+            )
+
+            if (!headInstead && !headShown) MessageNotifications.show(
                 context = applicationContext,
                 conversationId = conversationId,
                 sender = who,

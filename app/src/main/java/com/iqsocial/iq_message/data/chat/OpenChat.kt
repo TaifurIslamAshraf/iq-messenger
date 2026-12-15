@@ -22,6 +22,12 @@ object OpenChat {
 
     fun opened(conversationId: String) {
         id = conversationId
+        // Read now, so its chat head (if one is up) stops counting it, and
+        // hidden while this chat is on screen.
+        runCatching {
+            com.iqsocial.iq_message.chatheads.ChatHeadStateManager.markRead(conversationId)
+            com.iqsocial.iq_message.chatheads.InAppScreen.setOpenChat(conversationId)
+        }
     }
 
     /**
@@ -32,7 +38,10 @@ object OpenChat {
      * put a head over the conversation being read.
      */
     fun closed(conversationId: String) {
-        if (id == conversationId) id = null
+        if (id == conversationId) {
+            id = null
+            runCatching { com.iqsocial.iq_message.chatheads.InAppScreen.setOpenChat(null) }
+        }
     }
 
     fun isOpen(conversationId: String): Boolean =

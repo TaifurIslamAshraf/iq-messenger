@@ -84,6 +84,8 @@ import com.iqsocial.iq_message.ui.components.canTakeOverScreen
 import com.iqsocial.iq_message.ui.components.openFullScreenSettings
 import com.iqsocial.iq_message.ui.components.openPhoneCallSettings
 import com.iqsocial.iq_message.ui.components.phoneBlocksLockScreen
+import com.iqsocial.iq_message.chatheads.ChatHeadsTutorial
+import com.iqsocial.iq_message.chatheads.rememberChatHeadsSwitch
 import com.iqsocial.iq_message.ui.icons.IqIcons
 import com.iqsocial.iq_message.ui.theme.BrandSunset
 import com.iqsocial.iq_message.ui.theme.CanvasGrey
@@ -448,6 +450,33 @@ fun ProfileScreen(
                                     SettingsRepository.setActiveStatus(session.token, want)
                                 }
                             },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = Crimson,
+                                checkedBorderColor = Crimson
+                            )
+                        )
+                    }
+
+                    SettingDivider()
+                    // Chat heads (chatheads package): the row opens the tutorial, the
+                    // switch turns them on or off - on without the overlay permission
+                    // opens the tutorial too, which leads to it.
+                    val chatHeads = rememberChatHeadsSwitch()
+                    SettingRow(
+                        icon = IqIcons.ChatOutline,
+                        iconTint = CrimsonTint,
+                        title = "Chat heads",
+                        subtitle = if (chatHeads.on) {
+                            "New messages float over other apps"
+                        } else {
+                            "Tap to see how to turn them on"
+                        },
+                        onClick = { ChatHeadsTutorial.open() }
+                    ) {
+                        Switch(
+                            checked = chatHeads.on,
+                            onCheckedChange = chatHeads.change,
                             colors = SwitchDefaults.colors(
                                 checkedThumbColor = Color.White,
                                 checkedTrackColor = Crimson,

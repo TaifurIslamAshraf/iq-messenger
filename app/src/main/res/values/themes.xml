@@ -2,4 +2,14 @@
 <resources>
 
     <style name="Theme.IQMessage" parent="android:Theme.Material.Light.NoActionBar" />
+
+    <!-- The floating chat window: see-through over the app behind. The dim and the
+         open/close animation are drawn by the window itself, so neither is here. -->
+    <style name="Theme.IQMessage.FloatingChat" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
 </resources>
