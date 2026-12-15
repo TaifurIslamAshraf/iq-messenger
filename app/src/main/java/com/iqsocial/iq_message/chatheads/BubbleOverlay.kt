@@ -174,17 +174,32 @@ internal class BubbleOverlay(
     fun show(head: ChatHead, face: Bitmap?, unreadTotal: Int, stacked: Int) {
         bubble.bind(head.title, face, unreadTotal, stacked)
         if (bubbleAdded) {
-            if (bubble.visibility != View.VISIBLE) bubble.visibility = View.VISIBLE
+            if (bubble.visibility != View.VISIBLE) {
+                if (lastX == null) placeAtStart()
+                bubble.visibility = View.VISIBLE
+            }
             return
         }
         bubbleAdded = runCatching { manager.addView(bubble, bubbleParams) }
             .onFailure { Log.w(TAG, "Could not add the bubble", it) }
             .isSuccess
-        if (bubbleAdded && lastX == null) {
-            // First time up: against the right edge, the way people expect it.
-            bubbleParams.x = screenWidth() - bubbleSize
-            move()
-        }
+        if (bubbleAdded && lastX == null) placeAtStart()
+    }
+
+    /**
+     * Where a head first comes up: high on the right edge. Also where the next one
+     * comes up after the heads were dropped on the X, rather than down by the X.
+     */
+    private fun placeAtStart() {
+        bubbleParams.x = screenWidth() - bubbleSize
+        bubbleParams.y = context.dp(START_Y_DP)
+        move()
+    }
+
+    /** Dropped on the X: the place it was dragged to is not kept. */
+    private fun forgetPlace() {
+        lastX = null
+        lastY = null
     }
 
     /** Hidden but kept, so its place on screen is not forgotten. */
@@ -303,7 +318,12 @@ internal class BubbleOverlay(
                         return true
                     }
                     hideTarget()
-                    if (overTarget) onDismiss() else snapToEdge()
+                    if (overTarget) {
+                        forgetPlace()
+                        onDismiss()
+                    } else {
+                        snapToEdge()
+                    }
                 }
 
                 MotionEvent.ACTION_CANCEL -> {
