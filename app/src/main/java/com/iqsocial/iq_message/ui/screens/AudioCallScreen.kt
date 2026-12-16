@@ -1,7 +1,9 @@
 package com.iqsocial.iq_message.ui.screens
 
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -218,7 +220,15 @@ fun AudioCallScreen(
                         .padding(horizontal = d.gutter, vertical = d.gapSm)
                 )
             } else {
-            Spacer(Modifier.weight(0.5f))
+            // Once the call is up the caller moves up, and the room it leaves goes to
+            // the banner below. Split 1:2 as before, that room came out a little
+            // short of a 300x250 on an ordinary phone, so the banner never showed.
+            val callerRoom by animateFloatAsState(
+                targetValue = if (CallEngine.connected) 0.08f else 0.5f,
+                animationSpec = tween(450),
+                label = "callerRoom"
+            )
+            Spacer(Modifier.weight(callerRoom))
 
             /* -- caller ---------------------------------------------------- */
             BoxWithConstraints(
@@ -228,9 +238,18 @@ fun AudioCallScreen(
             ) {
                 // Side-by-side only when there is genuinely room for it; otherwise
                 // the avatar and name stack, which is what saves narrow screens.
-                val sideBySide = maxWidth >= 340.dp
-                val ring = (if (sideBySide) maxWidth * 0.48f else maxWidth * 0.60f)
-                    .coerceAtMost(240.dp)
+                //
+                // Once the call is up the banner needs the room below, so the caller
+                // goes compact: a smaller face with the name beside it, whatever
+                // the width. Stacked, a small phone had no 300x250 left anywhere.
+                val compact = CallEngine.connected
+                val sideBySide = compact || maxWidth >= 340.dp
+                val ringTarget = when {
+                    compact -> (maxWidth * 0.36f).coerceAtMost(132.dp)
+                    sideBySide -> (maxWidth * 0.48f).coerceAtMost(240.dp)
+                    else -> (maxWidth * 0.60f).coerceAtMost(240.dp)
+                }
+                val ring by animateDpAsState(ringTarget, tween(450), label = "callerRing")
                 val avatar = ring * 0.76f
 
                 if (sideBySide) {
@@ -275,9 +294,14 @@ fun AudioCallScreen(
                     .fillMaxWidth(),
                 contentAlignment = Alignment.Center
             ) {
-                val fits = maxHeight >= CALL_BANNER_HEIGHT + d.gapXl * 2 &&
+                val fits = maxHeight >= CALL_BANNER_HEIGHT + d.gapMd * 2 &&
                     maxWidth >= CALL_BANNER_WIDTH
                 if (fits && CallEngine.connected) CallBanner()
+                if (!fits && CallEngine.connected) {
+                    LaunchedEffect(maxWidth, maxHeight) {
+                        android.util.Log.i("CallBanner", "No room for the banner: $maxWidth x $maxHeight")
+                    }
+                }
             }
             }
 
