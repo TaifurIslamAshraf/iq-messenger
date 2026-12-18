@@ -637,6 +637,15 @@ object IqIcons {
 
     val Star = icon("Star") { fill { star() } }
 
+    /** An IQ Social coin: a disc with its rim, for coins as against stars. */
+    val Coin = icon("Coin") {
+        fill(PathFillType.EvenOdd) {
+            circle(12f, 12f, 9.6f)
+            circle(12f, 12f, 6.4f)
+        }
+        fill { circle(12f, 12f, 3.6f) }
+    }
+
     /**
      * A four-pointed star with a small one beside it: the mark every camera app
      * uses for "make the picture nicer", and the one thing a plain star does not

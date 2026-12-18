@@ -80,6 +80,7 @@ import com.iqsocial.iq_message.data.push.SocketAlerts
 import com.iqsocial.iq_message.data.remote.CallStatus
 import com.iqsocial.iq_message.data.remote.CallType
 import com.iqsocial.iq_message.data.remote.ChatSocket
+import com.iqsocial.iq_message.data.remote.TransferTotals
 import com.iqsocial.iq_message.ui.components.CallPermissions
 import com.iqsocial.iq_message.ui.components.ChatHeadsGate
 import com.iqsocial.iq_message.ui.components.ContactsAccessGate
@@ -116,6 +117,7 @@ import com.iqsocial.iq_message.ui.screens.SharedMediaScreen
 import com.iqsocial.iq_message.data.chat.ThreadJump
 import com.iqsocial.iq_message.data.reels.ReelsFeed
 import com.iqsocial.iq_message.ui.screens.ProfileScreen
+import com.iqsocial.iq_message.ui.screens.RewardsHistoryScreen
 import com.iqsocial.iq_message.ui.screens.RewardsScreen
 import com.iqsocial.iq_message.ui.screens.SignupScreen
 import com.iqsocial.iq_message.ui.screens.VideoCallScreen
@@ -177,6 +179,12 @@ sealed interface Route {
 
     /** Refer & Earn: this account's code and the people it is paid on. */
     data object Referrals : Route
+
+    /**
+     * Stars that came in, and transfers into IQ Social. [totals] are the transfer
+     * figures the opener already had, for the head of the transfers tab.
+     */
+    data class RewardsHistory(val transfers: Boolean = false, val totals: TransferTotals? = null) : Route
     data object Privacy : Route
     data object Notifications : Route
 
@@ -249,6 +257,7 @@ private fun screenName(route: Route, tab: HomeTab): String = when (route) {
     is Route.Reels -> "reels"
     Route.EditProfile -> "edit_profile"
     Route.Referrals -> "referrals"
+    is Route.RewardsHistory -> "rewards_history"
     Route.Privacy -> "privacy"
     Route.Notifications -> "notification_settings"
     Route.Permissions -> "permission_settings"
@@ -1082,6 +1091,9 @@ fun IqApp(
                         onEditProfile = { nav.push(Route.EditProfile) },
                         onQrCode = { nav.push(Route.QrCode) },
                         onReferrals = { nav.push(Route.Referrals) },
+                        onRewardsHistory = { transfers, totals ->
+                            nav.push(Route.RewardsHistory(transfers, totals))
+                        },
                         onCrop = { picked, kind ->
                             nav.push(
                                 Route.CropPicture(
@@ -1149,6 +1161,12 @@ fun IqApp(
                 Route.Privacy -> PrivacyScreen(onBack = { nav.pop() })
 
                 Route.Referrals -> ReferralsScreen(onBack = { nav.pop() })
+
+                is Route.RewardsHistory -> RewardsHistoryScreen(
+                    startOnTransfers = route.transfers,
+                    totals = route.totals,
+                    onBack = { nav.pop() }
+                )
 
                 Route.Notifications -> NotificationsScreen(onBack = { nav.pop() })
 
@@ -1420,6 +1438,7 @@ private fun HomeShell(
     onEditProfile: () -> Unit,
     onQrCode: () -> Unit,
     onReferrals: () -> Unit,
+    onRewardsHistory: (transfers: Boolean, totals: TransferTotals?) -> Unit,
     onCrop: (Uri, ProfileImage) -> Unit,
     onPrivacy: () -> Unit,
     onNotifications: () -> Unit,
@@ -1476,7 +1495,11 @@ private fun HomeShell(
                     onFindPeople = onNewMessage
                 )
 
-                HomeTab.Rewards -> RewardsScreen(onOpenChat = onOpenChat, onReferrals = onReferrals)
+                HomeTab.Rewards -> RewardsScreen(
+                    onOpenChat = onOpenChat,
+                    onReferrals = onReferrals,
+                    onHistory = onRewardsHistory
+                )
 
                 HomeTab.Settings -> ProfileScreen(
                     onBack = { onTabChange(HomeTab.Chats) },
