@@ -3,6 +3,7 @@ package com.iqsocial.iq_message.data.remote
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -14,9 +15,9 @@ class RewardsTodayTest {
          "talk_ms":600000,"target_ms":600000,"points":10,"completed_at":1,"collected_at":$collectedAt}
     """
 
-    private fun today(items: String, special: String) = RewardsToday.from(
+    private fun today(items: String, special: String, extra: String = "") = RewardsToday.from(
         JSONObject(
-            """{"day":"2026-11-28","server_now":5,"points":{"balance":85},
+            """{"day":"2026-11-28","server_now":5,"points":{"balance":85},$extra
                "slots":{"used":2,"total":7,"normal_free":5,"items":[$items]},"special":$special}"""
         )
     )
@@ -53,5 +54,39 @@ class RewardsTodayTest {
         assertTrue(ready.readyToCollect)
         assertFalse(collected.readyToCollect)
         assertFalse(nobody.readyToCollect)
+    }
+
+    @Test
+    fun `reads the success rate and what each collect adds to it`() {
+        val read = today("", "{}", """"success_rate":{"percentage":87.42,"per_collect":0.04},""")
+
+        assertEquals(SuccessRate(percentage = 87.42, perCollect = 0.04), read.successRate)
+    }
+
+    @Test
+    fun `has no success rate from a server older than it`() {
+        assertNull(today("", "{}").successRate)
+    }
+}
+
+/** `POST /v1/rewards/collect`: the stars, and what the success rate gained. */
+class CollectResultTest {
+
+    @Test
+    fun `reads the stars and the success rate's gain`() {
+        val read = CollectResult.from(
+            JSONObject("""{"points":10,"success_rate":{"gained":0.04,"percentage":87.46}}""")
+        )
+
+        assertEquals(CollectResult(stars = 10, rateGained = 0.04, ratePercent = 87.46), read)
+    }
+
+    @Test
+    fun `reads no gain while collecting adds none, or from an older server`() {
+        val off = CollectResult.from(JSONObject("""{"points":10,"success_rate":null}"""))
+        val older = CollectResult.from(JSONObject("""{"points":10}"""))
+
+        assertEquals(CollectResult(stars = 10, rateGained = null, ratePercent = null), off)
+        assertEquals(off, older)
     }
 }

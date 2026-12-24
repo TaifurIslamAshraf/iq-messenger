@@ -197,6 +197,49 @@ data class TransferTotals(val count: Int, val stars: Int, val coins: Int) {
     }
 }
 
+/**
+ * The person's success rate: the IQ Social one, the same number the IQ Social app shows and
+ * its coin redeem checks, not one of the messenger's own. Each Collect adds [perCollect]
+ * to it, up to 100; [perCollect] is 0 while that is turned off.
+ */
+@Immutable
+data class SuccessRate(
+    /** 0 to 100, to two decimals. */
+    val percentage: Double,
+    val perCollect: Double
+) {
+    companion object {
+        fun from(json: JSONObject): SuccessRate = SuccessRate(
+            percentage = json.optDouble("percentage", 0.0),
+            perCollect = json.optDouble("per_collect", 0.0)
+        )
+    }
+}
+
+/**
+ * What a Collect did: the stars it added and, while collecting adds any, what the success
+ * rate gained. [rateGained] is less than the usual gain on the way to 100%, and 0 there.
+ */
+@Immutable
+data class CollectResult(
+    val stars: Int,
+    /** Null while collecting adds no success rate. */
+    val rateGained: Double?,
+    /** The success rate after it; null with [rateGained]. */
+    val ratePercent: Double?
+) {
+    companion object {
+        fun from(json: JSONObject): CollectResult {
+            val rate = json.optJSONObject("success_rate")
+            return CollectResult(
+                stars = json.optInt("points"),
+                rateGained = rate?.optDouble("gained", 0.0),
+                ratePercent = rate?.optDouble("percentage", 0.0)
+            )
+        }
+    }
+}
+
 /** Everything `/v1/rewards/today` has to say. */
 @Immutable
 data class RewardsToday(
@@ -215,7 +258,9 @@ data class RewardsToday(
     val slots: List<RewardSlot>,
     val special: SpecialSlot,
     /** Null from a server that has no transfers yet: the screen then leaves them out. */
-    val transfer: TransferOffer? = null
+    val transfer: TransferOffer? = null,
+    /** Null from a server older than the success rate: the screen then leaves it out. */
+    val successRate: SuccessRate? = null
 ) {
     companion object {
         fun from(json: JSONObject): RewardsToday {
@@ -233,7 +278,8 @@ data class RewardsToday(
                 normalFree = slots.optInt("normal_free"),
                 slots = slots.optJSONArray("items").mapObjects(RewardSlot::from),
                 special = SpecialSlot.from(json.optJSONObject("special") ?: JSONObject()),
-                transfer = json.optJSONObject("transfer")?.let(TransferOffer::from)
+                transfer = json.optJSONObject("transfer")?.let(TransferOffer::from),
+                successRate = json.optJSONObject("success_rate")?.let(SuccessRate::from)
             )
         }
     }
@@ -369,16 +415,16 @@ object RewardsApi {
 
     /**
      * Adds today's completed slot with [uid] - a normal one or the special one - to
-     * the balance, and answers with the stars it added. 409 when it is not complete
-     * yet or was already collected; 404 once the day has reset.
+     * the balance and its gain to the success rate, and answers with both. 409 when it
+     * is not complete yet or was already collected; 404 once the day has reset.
      */
-    suspend fun collect(token: String, uid: String): ApiResult<Int> =
+    suspend fun collect(token: String, uid: String): ApiResult<CollectResult> =
         ApiClient.post(
             path = "/v1/rewards/collect",
             body = JSONObject().put("uid", uid),
             token = token,
             baseUrl = MessengerConfig.BASE_URL
-        ).mapTo { it.optInt("points") }
+        ).mapTo(CollectResult::from)
 
     /**
      * Picks the special person.

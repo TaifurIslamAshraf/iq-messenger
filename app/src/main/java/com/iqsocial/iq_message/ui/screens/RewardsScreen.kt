@@ -51,6 +51,7 @@ import com.iqsocial.iq_message.data.auth.SessionStore
 import com.iqsocial.iq_message.data.remote.ApiResult
 import com.iqsocial.iq_message.data.remote.AppliesFrom
 import com.iqsocial.iq_message.data.remote.ChatPerson
+import com.iqsocial.iq_message.data.remote.CollectResult
 import com.iqsocial.iq_message.data.remote.RewardSlot
 import com.iqsocial.iq_message.data.remote.RewardsApi
 import com.iqsocial.iq_message.data.remote.RewardsToday
@@ -226,8 +227,10 @@ fun RewardsScreen(
             Telemetry.event("reward_ad_" + outcome.name.lowercase())
             when (outcome) {
                 RewardedAds.Outcome.EARNED -> {
-                    val result = RewardsApi.collect(auth, uid)
-                    if (result is ApiResult.Failure) note = result.message
+                    note = when (val result = RewardsApi.collect(auth, uid)) {
+                        is ApiResult.Failure -> result.message
+                        is ApiResult.Success -> collectedNote(result.data)
+                    }
                     reload()
                 }
                 RewardedAds.Outcome.DISMISSED ->
@@ -625,6 +628,20 @@ private fun Summary(state: RewardsToday, liveMs: Long, onHistory: () -> Unit) {
             modifier = Modifier.weight(1f)
         )
     }
+    state.successRate?.let { rate ->
+        Figure(
+            label = if (rate.perCollect > 0.0) {
+                "Success rate · +${percentOf(rate.perCollect)} each collect"
+            } else {
+                "Success rate"
+            },
+            value = percentOf(rate.percentage),
+            tint = Ink,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = d.gutter, end = d.gutter, bottom = d.gapMd)
+        )
+    }
     if (state.resetsAt > 0L) {
         Text(
             "Resets at " + clockOf(state.resetsAt),
@@ -1001,6 +1018,21 @@ private fun StarAmount(stars: Int, tint: Color) {
             maxLines = 1
         )
     }
+}
+
+/** "87.42%": the success rate, always to two decimals, as IQ Social shows it. */
+internal fun percentOf(points: Double): String = String.format(Locale.US, "%.2f%%", points)
+
+/**
+ * What a Collect that went through says: the stars, and what the success rate gained.
+ * Nothing when it gained nothing (already at 100%, or gains turned off): the stars on
+ * the card are said already.
+ */
+internal fun collectedNote(result: CollectResult): String? {
+    val gained = result.rateGained ?: return null
+    if (gained <= 0.0) return null
+    val now = result.ratePercent?.let { ", now ${percentOf(it)}" }.orEmpty()
+    return "+${grouped(result.stars)} ★ collected. Success rate +${percentOf(gained)}$now."
 }
 
 /** "4:59" - minutes and seconds, for the short wait between collects. */
