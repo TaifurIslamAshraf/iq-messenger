@@ -150,6 +150,96 @@ data class LiveTalk(
     }
 }
 
+/**
+ * The one transfer on offer: exactly [stars] become [coinsNet] coins in the user's
+ * IQ Social wallet, after [vatCoins] of VAT. Never more or less than [stars] - the
+ * server takes no amount - so every figure here is for showing, not choosing.
+ */
+@Immutable
+data class TransferOffer(
+    val stars: Int,
+    val coinsGross: Int,
+    val vatPercent: Double,
+    val vatCoins: Int,
+    val coinsNet: Int,
+    /** "100 ★ = 10 coins". */
+    val rateStars: Int,
+    val rateCoins: Int,
+    val canTransfer: Boolean,
+    val starsNeeded: Int,
+    /** Transfers made ever, the stars they took and the coins they paid (after VAT). */
+    val totals: TransferTotals
+) {
+    companion object {
+        fun from(json: JSONObject): TransferOffer {
+            val rate = json.optJSONObject("rate") ?: JSONObject()
+            return TransferOffer(
+                stars = json.optInt("stars"),
+                coinsGross = json.optInt("coins_gross"),
+                vatPercent = json.optDouble("vat_percent", 0.0),
+                vatCoins = json.optInt("vat_coins"),
+                coinsNet = json.optInt("coins_net"),
+                rateStars = rate.optInt("stars"),
+                rateCoins = rate.optInt("coins"),
+                canTransfer = json.optBoolean("can_transfer"),
+                starsNeeded = json.optInt("stars_needed"),
+                totals = TransferTotals.from(json.optJSONObject("totals") ?: JSONObject())
+            )
+        }
+    }
+}
+
+@Immutable
+data class TransferTotals(val count: Int, val stars: Int, val coins: Int) {
+    companion object {
+        fun from(json: JSONObject): TransferTotals =
+            TransferTotals(json.optInt("count"), json.optInt("stars"), json.optInt("coins"))
+    }
+}
+
+/**
+ * The person's success rate: the IQ Social one, the same number the IQ Social app shows and
+ * its coin redeem checks, not one of the messenger's own. Each Collect adds [perCollect]
+ * to it, up to 100; [perCollect] is 0 while that is turned off.
+ */
+@Immutable
+data class SuccessRate(
+    /** 0 to 100, to two decimals. */
+    val percentage: Double,
+    val perCollect: Double
+) {
+    companion object {
+        fun from(json: JSONObject): SuccessRate = SuccessRate(
+            percentage = json.optDouble("percentage", 0.0),
+            perCollect = json.optDouble("per_collect", 0.0)
+        )
+    }
+}
+
+/**
+ * What a Collect did: the stars it added and, while collecting adds any, what the success
+ * rate gained. [rateGained] is less than the usual gain on the way to 100%, and 0 there.
+ */
+@Immutable
+data class CollectResult(
+    val stars: Int,
+    /** Null while collecting adds no success rate. */
+    val rateGained: Double?,
+    /** The success rate after it; null with [rateGained]. */
+    val ratePercent: Double?
+) {
+    companion object {
+        fun from(json: JSONObject): CollectResult {
+            val rate = json.optJSONObject("success_rate")
+            return CollectResult(
+                stars = json.optInt("points"),
+                rateGained = rate?.optDouble("gained", 0.0),
+                ratePercent = rate?.optDouble("percentage", 0.0)
+            )
+        }
+    }
+}
+
 /** Everything `/v1/rewards/today` has to say. */
 @Immutable
 data class RewardsToday(
@@ -166,7 +256,11 @@ data class RewardsToday(
     /** Normal slots nobody has yet: the next calls with someone new fill them. */
     val normalFree: Int,
     val slots: List<RewardSlot>,
-    val special: SpecialSlot
+    val special: SpecialSlot,
+    /** Null from a server that has no transfers yet: the screen then leaves them out. */
+    val transfer: TransferOffer? = null,
+    /** Null from a server older than the success rate: the screen then leaves it out. */
+    val successRate: SuccessRate? = null
 ) {
     companion object {
         fun from(json: JSONObject): RewardsToday {
@@ -183,7 +277,9 @@ data class RewardsToday(
                 slotsTotal = slots.optInt("total"),
                 normalFree = slots.optInt("normal_free"),
                 slots = slots.optJSONArray("items").mapObjects(RewardSlot::from),
-                special = SpecialSlot.from(json.optJSONObject("special") ?: JSONObject())
+                special = SpecialSlot.from(json.optJSONObject("special") ?: JSONObject()),
+                transfer = json.optJSONObject("transfer")?.let(TransferOffer::from),
+                successRate = json.optJSONObject("success_rate")?.let(SuccessRate::from)
             )
         }
     }
@@ -204,6 +300,107 @@ data class SpecialChange(
     }
 }
 
+/** Where a row of stars came from. */
+enum class EarningKind(val wire: String) {
+    SLOT("slot"),
+    SPECIAL("special"),
+    REFERRAL("referral");
+
+    companion object {
+        fun from(value: String?): EarningKind =
+            entries.firstOrNull { it.wire.equals(value, ignoreCase = true) } ?: SLOT
+    }
+}
+
+/** Stars that came in: a collected slot, or commission from someone referred. */
+@Immutable
+data class Earning(
+    val id: String,
+    val kind: EarningKind,
+    val stars: Int,
+    /** Who the slot was for, or who paid the commission; null once that account is gone. */
+    val person: ChatPerson?,
+    /** Referral only: 1 or 2. */
+    val level: Int?,
+    /** Slots only: the reward day, `YYYY-MM-DD`. */
+    val day: String?,
+    val at: Long
+) {
+    companion object {
+        fun from(json: JSONObject): Earning = Earning(
+            id = json.string("id"),
+            kind = EarningKind.from(json.string("kind")),
+            stars = json.optInt("stars"),
+            person = json.optJSONObject("person")?.let(ChatPerson::from),
+            level = if (json.isNull("level")) null else json.optInt("level"),
+            day = json.string("day").ifBlank { null },
+            at = json.optLong("at")
+        )
+    }
+}
+
+@Immutable
+data class EarningPage(val items: List<Earning>, val nextCursor: String?) {
+    companion object {
+        fun from(json: JSONObject): EarningPage = EarningPage(
+            items = json.optJSONArray("items").mapObjects(Earning::from),
+            nextCursor = json.string("next_cursor").ifBlank { null }
+        )
+    }
+}
+
+/** A transfer as the server last saw it; anything not finished yet is [PROCESSING]. */
+enum class TransferStatus(val wire: String) {
+    COMPLETED("completed"),
+    PROCESSING("processing"),
+    /** The stars left but the server could not confirm the coins arrived: support settles it. */
+    REVIEW("review");
+
+    companion object {
+        fun from(value: String?): TransferStatus =
+            entries.firstOrNull { it.wire.equals(value, ignoreCase = true) } ?: PROCESSING
+    }
+}
+
+/** One transfer into IQ Social. [id] is the id IQ Social's Coin Transactions show for it too. */
+@Immutable
+data class StarTransfer(
+    val id: String,
+    val status: TransferStatus,
+    val stars: Int,
+    val coinsGross: Int,
+    val vatPercent: Double,
+    val vatCoins: Int,
+    val coinsNet: Int,
+    val createdAt: Long,
+    /** 0 until it is complete. */
+    val completedAt: Long
+) {
+    companion object {
+        fun from(json: JSONObject): StarTransfer = StarTransfer(
+            id = json.string("id"),
+            status = TransferStatus.from(json.string("status")),
+            stars = json.optInt("stars"),
+            coinsGross = json.optInt("coins_gross"),
+            vatPercent = json.optDouble("vat_percent", 0.0),
+            vatCoins = json.optInt("vat_coins"),
+            coinsNet = json.optInt("coins_net"),
+            createdAt = json.optLong("created_at"),
+            completedAt = json.optLong("completed_at")
+        )
+    }
+}
+
+@Immutable
+data class TransferPage(val items: List<StarTransfer>, val nextCursor: String?) {
+    companion object {
+        fun from(json: JSONObject): TransferPage = TransferPage(
+            items = json.optJSONArray("items").mapObjects(StarTransfer::from),
+            nextCursor = json.string("next_cursor").ifBlank { null }
+        )
+    }
+}
+
 /**
  * `/v1/rewards`.
  *
@@ -218,16 +415,16 @@ object RewardsApi {
 
     /**
      * Adds today's completed slot with [uid] - a normal one or the special one - to
-     * the balance, and answers with the stars it added. 409 when it is not complete
-     * yet or was already collected; 404 once the day has reset.
+     * the balance and its gain to the success rate, and answers with both. 409 when it
+     * is not complete yet or was already collected; 404 once the day has reset.
      */
-    suspend fun collect(token: String, uid: String): ApiResult<Int> =
+    suspend fun collect(token: String, uid: String): ApiResult<CollectResult> =
         ApiClient.post(
             path = "/v1/rewards/collect",
             body = JSONObject().put("uid", uid),
             token = token,
             baseUrl = MessengerConfig.BASE_URL
-        ).mapTo { it.optInt("points") }
+        ).mapTo(CollectResult::from)
 
     /**
      * Picks the special person.
@@ -248,4 +445,37 @@ object RewardsApi {
     suspend fun clearSpecial(token: String): ApiResult<SpecialChange> =
         ApiClient.delete("/v1/rewards/special", token, MessengerConfig.BASE_URL)
             .mapTo(SpecialChange::from)
+
+    /** Stars that came in, newest first. Pass the last page's cursor for the next. */
+    suspend fun earnings(token: String, cursor: String? = null): ApiResult<EarningPage> =
+        ApiClient.get("/v1/rewards/earnings" + cursorQuery(cursor), token, MessengerConfig.BASE_URL)
+            .mapTo(EarningPage::from)
+
+    /** Transfers into IQ Social, newest first. */
+    suspend fun transfers(token: String, cursor: String? = null): ApiResult<TransferPage> =
+        ApiClient.get("/v1/rewards/transfers" + cursorQuery(cursor), token, MessengerConfig.BASE_URL)
+            .mapTo(TransferPage::from)
+
+    /**
+     * Moves the offer's stars into IQ Social coins, at once.
+     *
+     * [requestKey] is made once per tap and sent again, unchanged, when that tap is
+     * retried after a timeout or a 5xx: the server answers a key it has seen with the
+     * transfer it already made, so a retry can never move the stars twice. A 409 -
+     * not enough stars - moved nothing, and the key is spent: the next tap needs a
+     * new one.
+     */
+    suspend fun transfer(token: String, requestKey: String): ApiResult<StarTransfer> =
+        ApiClient.post(
+            path = "/v1/rewards/transfers",
+            body = JSONObject().put("request_key", requestKey),
+            token = token,
+            baseUrl = MessengerConfig.BASE_URL
+        ).mapTo(StarTransfer::from)
+
+    /** A fresh [transfer] key. */
+    fun newRequestKey(): String = java.util.UUID.randomUUID().toString()
+
+    private fun cursorQuery(cursor: String?): String =
+        cursor?.let { "?cursor=" + java.net.URLEncoder.encode(it, "UTF-8") }.orEmpty()
 }

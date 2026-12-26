@@ -51,12 +51,15 @@ import com.iqsocial.iq_message.data.auth.SessionStore
 import com.iqsocial.iq_message.data.remote.ApiResult
 import com.iqsocial.iq_message.data.remote.AppliesFrom
 import com.iqsocial.iq_message.data.remote.ChatPerson
+import com.iqsocial.iq_message.data.remote.CollectResult
 import com.iqsocial.iq_message.data.remote.RewardSlot
 import com.iqsocial.iq_message.data.remote.RewardsApi
 import com.iqsocial.iq_message.data.remote.RewardsToday
 import com.iqsocial.iq_message.data.remote.SlotStatus
 import com.iqsocial.iq_message.data.remote.SpecialChange
 import com.iqsocial.iq_message.data.remote.SpecialSlot
+import com.iqsocial.iq_message.data.remote.TransferOffer
+import com.iqsocial.iq_message.data.remote.TransferTotals
 import com.iqsocial.iq_message.ui.components.Avatar
 import com.iqsocial.iq_message.ui.components.SkeletonLine
 import com.iqsocial.iq_message.ui.components.shimmer
@@ -88,13 +91,17 @@ import java.util.Locale
  *
  * Four calls back it: `GET /v1/rewards/today` for all of the above,
  * `POST /v1/rewards/collect` for the button, and `PUT`/`DELETE /v1/rewards/special`
- * to pick or clear the chosen person.
+ * to pick or clear the chosen person. Stars leave through one door:
+ * `POST /v1/rewards/transfers`, which turns a fixed number of them into IQ Social
+ * coins ([TransferSheet]).
  */
 @Composable
 fun RewardsScreen(
     onOpenChat: (String) -> Unit = {},
     /** Refer & Earn, where commission from referred people comes from. */
-    onReferrals: () -> Unit = {}
+    onReferrals: () -> Unit = {},
+    /** The history: stars in, or (when true) transfers out, with the transfer totals known here. */
+    onHistory: (transfers: Boolean, totals: TransferTotals?) -> Unit = { _, _ -> }
 ) {
     SystemBarIcons(darkIcons = true)
     val d = IqTheme.dimens
@@ -115,6 +122,7 @@ fun RewardsScreen(
     /** Whose slot is being collected right now, so its button can say so. */
     var collecting by remember { mutableStateOf<String?>(null) }
     var note by remember { mutableStateOf<String?>(null) }
+    var converting by remember { mutableStateOf(false) }
 
     LaunchedEffect(token, attempt) {
         failure = null
@@ -229,8 +237,10 @@ fun RewardsScreen(
             Telemetry.event("reward_ad_" + outcome.name.lowercase())
             when (outcome) {
                 RewardedAds.Outcome.EARNED -> {
-                    val result = RewardsApi.collect(auth, uid)
-                    if (result is ApiResult.Failure) note = result.message
+                    note = when (val result = RewardsApi.collect(auth, uid)) {
+                        is ApiResult.Failure -> result.message
+                        is ApiResult.Success -> collectedNote(result.data)
+                    }
                     reload()
                 }
                 RewardedAds.Outcome.DISMISSED ->
@@ -324,7 +334,18 @@ fun RewardsScreen(
             ) {
 
                 if (state != null) {
-                    item { Summary(state, liveMs) }
+                    item { Summary(state, liveMs, onHistory = { onHistory(false, state.transfer?.totals) }) }
+
+                    state.transfer?.let { offer ->
+                        item {
+                            TransferCard(
+                                offer = offer,
+                                balance = state.stars,
+                                onOpen = { converting = true },
+                                onHistory = { onHistory(true, offer.totals) }
+                            )
+                        }
+                    }
 
                     item {
                         SpecialCard(
@@ -423,6 +444,25 @@ fun RewardsScreen(
                 scope.launch { applySpecial(RewardsApi.setSpecial(auth, uid), picked = true) }
             },
             onDismiss = { picking = false }
+        )
+    }
+
+    val offer = state?.transfer
+    if (converting && state != null && offer != null) {
+        TransferSheet(
+            offer = offer,
+            balance = state.stars,
+            token = token,
+            onTransferred = { reload() },
+            onHistory = { totals ->
+                converting = false
+                onHistory(true, totals)
+            },
+            onDismiss = { asked ->
+                converting = false
+                // Closed while a transfer was on its way: whatever it did, show it.
+                if (asked) reload()
+            }
         )
     }
 }
@@ -572,7 +612,7 @@ private val SLOT_NAMES = listOf(0.46f, 0.58f, 0.38f, 0.52f)
 private val SLOT_SUBS = listOf(0.3f, 0.24f, 0.34f, 0.27f)
 
 @Composable
-private fun Summary(state: RewardsToday, liveMs: Long) {
+private fun Summary(state: RewardsToday, liveMs: Long, onHistory: () -> Unit) {
     val d = IqTheme.dimens
     Row(
         Modifier
@@ -582,9 +622,11 @@ private fun Summary(state: RewardsToday, liveMs: Long) {
     ) {
         Figure(
             label = "Stars",
-            value = state.stars.toString(),
+            value = grouped(state.stars),
             tint = Crimson,
             icon = true,
+            link = "History",
+            onLink = onHistory,
             modifier = Modifier.weight(1f)
         )
         Figure(
@@ -594,6 +636,20 @@ private fun Summary(state: RewardsToday, liveMs: Long) {
             value = spanOf(state.usedMs + liveMs),
             tint = Ink,
             modifier = Modifier.weight(1f)
+        )
+    }
+    state.successRate?.let { rate ->
+        Figure(
+            label = if (rate.perCollect > 0.0) {
+                "Success rate · +${percentOf(rate.perCollect)} each collect"
+            } else {
+                "Success rate"
+            },
+            value = percentOf(rate.percentage),
+            tint = Ink,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = d.gutter, end = d.gutter, bottom = d.gapMd)
         )
     }
     if (state.resetsAt > 0L) {
@@ -613,13 +669,17 @@ private fun Figure(
     tint: Color,
     modifier: Modifier = Modifier,
     /** A star before the figure, for the one that counts stars. */
-    icon: Boolean = false
+    icon: Boolean = false,
+    /** Words that make the whole tile a way somewhere, said in its label row. */
+    link: String? = null,
+    onLink: () -> Unit = {}
 ) {
     val d = IqTheme.dimens
     Column(
         modifier
             .clip(RoundedCornerShape(d.radiusMd))
             .background(CanvasGrey)
+            .clickable(enabled = link != null, onClick = onLink)
             .padding(d.gapMd)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -635,7 +695,95 @@ private fun Figure(
                 maxLines = 1
             )
         }
-        Text(label, style = MaterialTheme.typography.bodyMedium, color = InkMuted, maxLines = 1)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                label,
+                style = MaterialTheme.typography.bodyMedium,
+                color = InkMuted,
+                maxLines = 1,
+                modifier = Modifier.weight(1f)
+            )
+            if (link != null) {
+                Text(link, style = MaterialTheme.typography.titleSmall, color = Crimson, maxLines = 1)
+                Icon(IqIcons.ChevronRight, null, Modifier.size(d.iconXs), tint = Crimson)
+            }
+        }
+    }
+}
+
+/**
+ * Stars into IQ Social coins: what one transfer gives, how near the balance is, and
+ * the way into [TransferSheet]. The button opens the sheet even while short, so the
+ * deal can be read before it can be done; the sheet's own button says what is missing.
+ */
+@Composable
+private fun TransferCard(offer: TransferOffer, balance: Int, onOpen: () -> Unit, onHistory: () -> Unit) {
+    val d = IqTheme.dimens
+    val fraction = if (offer.stars > 0) (balance.toFloat() / offer.stars).coerceIn(0f, 1f) else 0f
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = d.gutter, vertical = d.gapSm)
+            .clip(RoundedCornerShape(d.radiusMd))
+            .background(CanvasGrey)
+            .padding(d.gapMd)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier
+                    .size(d.avatarSm)
+                    .clip(CircleShape)
+                    .background(CrimsonTint),
+                contentAlignment = Alignment.Center
+            ) { Icon(IqIcons.Coin, null, Modifier.size(d.iconSm), tint = Crimson) }
+            Spacer(Modifier.width(d.gapSm))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "Convert to IQ Social coins",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    "${grouped(offer.stars)} ★ → ${grouped(offer.coinsNet)} coins after " +
+                        vatPercentText(offer.vatPercent) + " VAT",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = InkMuted,
+                    maxLines = 2
+                )
+            }
+        }
+        Spacer(Modifier.height(d.gapMd))
+        Bar(fraction = fraction, done = offer.canTransfer)
+        Spacer(Modifier.height(d.gapXs))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "${grouped(minOf(balance, offer.stars))} / ${grouped(offer.stars)} ★",
+                style = MaterialTheme.typography.bodyMedium,
+                color = InkMuted,
+                modifier = Modifier.weight(1f)
+            )
+            if (offer.totals.count > 0) {
+                Text(
+                    "${grouped(offer.totals.coins)} coins received",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Crimson,
+                    maxLines = 1,
+                    modifier = Modifier.clickable(onClick = onHistory)
+                )
+            }
+        }
+        Spacer(Modifier.height(d.gapMd))
+        RewardButton(
+            label = if (offer.canTransfer) "Convert ${grouped(offer.stars)} ★" else "Need ${grouped(offer.starsNeeded)} more ★",
+            filled = offer.canTransfer,
+            enabled = true,
+            onClick = onOpen,
+            modifier = Modifier.fillMaxWidth(),
+            icon = if (offer.canTransfer) IqIcons.Coin else IqIcons.Lock
+        )
     }
 }
 
@@ -728,7 +876,7 @@ private fun SpecialCard(
             Spacer(Modifier.height(d.gapMd))
             if (waitMs > 0L && !collecting) {
                 // The button waits, and says for how long.
-                Action(
+                RewardButton(
                     label = "Collect again in " + waitClock(waitMs),
                     filled = true,
                     enabled = false,
@@ -737,7 +885,7 @@ private fun SpecialCard(
                     icon = IqIcons.Clock
                 )
             } else {
-                Action(
+                RewardButton(
                     label = if (collecting) "Collecting…" else "Collect ${special.stars} stars",
                     filled = true,
                     enabled = !collecting,
@@ -765,7 +913,7 @@ private fun SpecialCard(
             return@Column
         }
         Row(horizontalArrangement = Arrangement.spacedBy(d.gapSm)) {
-            Action(
+            RewardButton(
                 label = if (who == null) "Pick someone" else "Change",
                 filled = true,
                 enabled = !busy,
@@ -773,7 +921,7 @@ private fun SpecialCard(
                 modifier = Modifier.weight(1f)
             )
             if (who != null) {
-                Action(
+                RewardButton(
                     label = "Clear",
                     filled = false,
                     enabled = !busy,
@@ -831,7 +979,7 @@ internal fun lockLeft(ms: Long): String {
 }
 
 @Composable
-private fun Action(
+internal fun RewardButton(
     label: String,
     filled: Boolean,
     enabled: Boolean,
@@ -880,6 +1028,21 @@ private fun StarAmount(stars: Int, tint: Color) {
             maxLines = 1
         )
     }
+}
+
+/** "87.42%": the success rate, always to two decimals, as IQ Social shows it. */
+internal fun percentOf(points: Double): String = String.format(Locale.US, "%.2f%%", points)
+
+/**
+ * What a Collect that went through says: the stars, and what the success rate gained.
+ * Nothing when it gained nothing (already at 100%, or gains turned off): the stars on
+ * the card are said already.
+ */
+internal fun collectedNote(result: CollectResult): String? {
+    val gained = result.rateGained ?: return null
+    if (gained <= 0.0) return null
+    val now = result.ratePercent?.let { ", now ${percentOf(it)}" }.orEmpty()
+    return "+${grouped(result.stars)} ★ collected. Success rate +${percentOf(gained)}$now."
 }
 
 /** "4:59" - minutes and seconds, for the short wait between collects. */
