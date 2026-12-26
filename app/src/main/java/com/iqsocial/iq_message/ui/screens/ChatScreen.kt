@@ -378,6 +378,9 @@ fun ChatScreen(
     // The peer's answer comes from the server, not from the `Person` in the
     // conversation: nothing ever filled that field in. `GET /v1/settings/users/
     // {uid}` is the question, and [peerAllowsScreenshot] asks it.
+    //
+    // Only the server's explicit yes for this person opens it. Not knowing yet who
+    // the chat is with - or a group, with nobody single to ask - stays locked.
     val peerAllows = peerAllowsScreenshot(peer?.uid, conversationId)
     SecureScreen(!peerAllows)
 
@@ -4842,6 +4845,14 @@ private fun VoiceBubble(message: Message, onLongPress: () -> Unit = {}) {
     // wait looks like from the outside: it is coming, or it did not arrive.
     val fetching = VoicePlayer.loadingId == message.id
     val unplayable = VoicePlayer.failedId == message.id
+
+    // Somebody else's note: its start fetched as soon as it is on screen, so the
+    // tap plays at once. Already done when it arrived, this costs nothing.
+    LaunchedEffect(message.id) {
+        if (!message.fromMe && message.uploadProgress < 0f) {
+            VoicePlayer.prefetch(context, token, message.id)
+        }
+    }
 
     /**
      * Where a finger is holding the playing head, or null when none is.

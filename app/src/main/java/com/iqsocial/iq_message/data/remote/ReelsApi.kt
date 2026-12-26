@@ -58,7 +58,9 @@ data class Reel(
 data class ReelPage(
     val items: List<Reel>,
     /** Null at the end of the feed. Sent back exactly as received. */
-    val nextCursor: String?
+    val nextCursor: String?,
+    /** The response as it came, for keeping on disk and reading back with [ReelsApi.pageOf]. */
+    val raw: String = ""
 )
 
 /**
@@ -86,14 +88,16 @@ object ReelsApi {
             append("/v1/reels?limit=").append(limit.coerceIn(1, 100))
             if (!cursor.isNullOrBlank()) append("&cursor=").append(Uri.encode(cursor))
         }
-        return ApiClient.get(path, token, MessengerConfig.BASE_URL).mapTo { json ->
-            ReelPage(
-                // "A reel with video_url: "" has nothing to play: skip it."
-                items = json.optJSONArray("items")
-                    .mapObjects(Reel::from)
-                    .filter { it.id.isNotBlank() && it.videoUrl.isNotBlank() },
-                nextCursor = json.string("next_cursor").ifBlank { null }
-            )
-        }
+        return ApiClient.get(path, token, MessengerConfig.BASE_URL).mapTo(::pageOf)
     }
+
+    /** A page out of the server's answer - fresh, or kept from an earlier launch. */
+    fun pageOf(json: JSONObject): ReelPage = ReelPage(
+        // "A reel with video_url: "" has nothing to play: skip it."
+        items = json.optJSONArray("items")
+            .mapObjects(Reel::from)
+            .filter { it.id.isNotBlank() && it.videoUrl.isNotBlank() },
+        nextCursor = json.string("next_cursor").ifBlank { null },
+        raw = json.toString()
+    )
 }

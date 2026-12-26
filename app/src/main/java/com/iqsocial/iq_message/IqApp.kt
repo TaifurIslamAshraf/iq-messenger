@@ -36,6 +36,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Modifier
@@ -374,7 +375,27 @@ fun IqApp(
     /** Set when a chat request's notification was tapped. */
     openRequests: Boolean = false,
     /** Called once the Requests box is up, for the same reason. */
-    onRequestsOpened: () -> Unit = {}
+    onRequestsOpened: () -> Unit = {},
+    /**
+     * Drawn inside a chat head's panel, over other apps, rather than as the app.
+     *
+     * The same screens, tabs and navigation - but none of what the app does once
+     * for the whole phone: calls, the floating call window, the proximity lock,
+     * the socket, the outbox, push registration and the permission prompts are all
+     * left to the app proper, which may well be running behind. Two of those at
+     * once would send a message twice or fight over a call. A call - placed here,
+     * or one that arrives - goes to the app instead, through [onHandOff].
+     */
+    floating: Boolean = false,
+    /** In the panel: hands over to the app proper, for a call or a sign-out. */
+    onHandOff: () -> Unit = {},
+    /**
+     * In the panel: the chat on screen inside the app, or null. The panel gives it a
+     * head in its bar, the way a chat opened from a head has one.
+     */
+    onChatShown: (String?) -> Unit = {},
+    /** In the panel: counts up each time the app's icon in the bar asks for the chat list. */
+    homeAsked: Int = 0
 ) {
     // A stored token skips straight past the auth screens on relaunch.
     val auth = rememberAuthRepository()
@@ -382,6 +403,18 @@ fun IqApp(
         Navigator(if (auth.isSignedIn()) Route.Home else Route.Login)
     }
     var tab by rememberSaveable { mutableStateOf(HomeTab.Chats) }
+
+    if (floating) {
+        val shownChat = (nav.current as? Route.Chat)?.conversationId
+        LaunchedEffect(shownChat) { onChatShown(shownChat) }
+        DisposableEffect(Unit) { onDispose { onChatShown(null) } }
+        LaunchedEffect(homeAsked) {
+            if (homeAsked > 0 && auth.isSignedIn()) {
+                nav.replaceAll(Route.Home)
+                tab = HomeTab.Chats
+            }
+        }
+    }
 
     // Realtime is a property of being signed in, not of any one screen, so it is
     // opened here and torn down on log-out.
@@ -394,9 +427,11 @@ fun IqApp(
     LaunchedEffect(nav.current, tab) {
         Telemetry.screen(screenName(nav.current, tab))
         // Chat heads stay hidden on the home tab (chatheads.InAppScreen).
-        com.iqsocial.iq_message.chatheads.InAppScreen.setHome(
-            nav.current == Route.Home && tab == HomeTab.Chats
-        )
+        if (!floating) {
+            com.iqsocial.iq_message.chatheads.InAppScreen.setHome(
+                nav.current == Route.Home && tab == HomeTab.Chats
+            )
+        }
     }
     // Photos survive eviction from memory here, so scrolling back to one does not
     // fetch it again.
@@ -453,12 +488,21 @@ fun IqApp(
     var setAside by remember { mutableStateOf<String?>(null) }
 
     val live = CallCenter.call
+    /** In the panel: the call already running as it opened, which is left alone. */
+    val callAtOpen = remember { CallCenter.call?.id }
     // Asked for while the call is already connecting, not before it. Waiting on a
     // dialog first would put a silence at the front of every call.
-    if (live != null) CallPermissions()
+    if (live != null && !floating) CallPermissions()
     // Ringing for this person - not the same as the call's own status, in a group.
     val ringingHere = CallCenter.ringingHere
     LaunchedEffect(live?.id, live?.status, ringingHere) {
+        // The panel shows no call: a new one - placed from it, or ringing - takes
+        // the whole screen, in the app. One already running when the panel opened
+        // stays where it was, with the strip at the top to go back to it.
+        if (floating) {
+            if (live != null && (ringingHere || live.id != callAtOpen)) onHandOff()
+            return@LaunchedEffect
+        }
         val onCall = nav.current is Route.IncomingCall ||
             nav.current is Route.AudioCall ||
             nav.current is Route.VideoCall
@@ -523,6 +567,7 @@ fun IqApp(
      * with the process, and nothing else is ever going to finish it.
      */
     LaunchedEffect(session.token, ChatSocket.connected) {
+        if (floating) return@LaunchedEffect
         val auth = session.token ?: return@LaunchedEffect
         if (auth.isBlank()) return@LaunchedEffect
         ChatMessages.recoverInterrupted(context)
@@ -546,6 +591,7 @@ fun IqApp(
      * looking - which is most of when it matters.
      */
     DisposableEffect(Unit) {
+        if (floating) return@DisposableEffect onDispose { }
         Reachability.start(context) {
             val auth = SessionStore(context).token
             if (!auth.isNullOrBlank()) {
@@ -557,6 +603,7 @@ fun IqApp(
     }
 
     LaunchedEffect(session.token) {
+        if (floating) return@LaunchedEffect
         session.token?.let(ChatSocket::connect)
         // Started with the socket because it listens to the socket, and torn down
         // with it on sign-out. It announces every message while the app is running,
@@ -603,6 +650,7 @@ fun IqApp(
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, session.token) {
+        if (floating) return@DisposableEffect onDispose { }
         fun send() {
             if (session.token.isNullOrBlank()) return
             IqMessagingService.ensureChannels(context)
@@ -660,11 +708,11 @@ fun IqApp(
 
     // Asked for after sign-in rather than at launch, where it would be the first
     // thing a stranger sees. Nothing depends on the answer.
-    if (auth.isSignedIn() && inFront) NotificationsGate()
+    if (auth.isSignedIn() && inFront && !floating) NotificationsGate()
     // After it, not beside it: notifications come first, and two permission
     // dialogs at once is a wall rather than a question.
-    if (auth.isSignedIn() && inFront) FullScreenCallsGate()
-    if (auth.isSignedIn() && inFront) ChatHeadsGate()
+    if (auth.isSignedIn() && inFront && !floating) FullScreenCallsGate()
+    if (auth.isSignedIn() && inFront && !floating) ChatHeadsGate()
 
 
     /**
@@ -735,9 +783,11 @@ fun IqApp(
     // Keyed on the call too: `CallCenter.adopt` takes the lock itself as the call
     // starts, and this has to have the last word over that.
     LaunchedEffect(atEar, live?.id, live?.status) {
+        if (floating) return@LaunchedEffect
         if (atEar) CallScreenLock.begin(context, video = false) else CallScreenLock.release()
     }
     LaunchedEffect(minimisable, nav.current, hasPicture) {
+        if (floating) return@LaunchedEffect
         // The floating window's shape follows this too: a call that grew a picture
         // should not keep the square window a voice call was given.
         CallWindow.showing(minimisable, nav.current is Route.VideoCall || hasPicture)
@@ -751,13 +801,31 @@ fun IqApp(
      * notification, and a thumbnail of it offers no way to answer.
      */
     LaunchedEffect(live?.id, live?.status, ringingHere) {
+        if (floating) return@LaunchedEffect
         CallWindow.inCall(live != null && !ringingHere)
+    }
+
+    // The volume keys turn the call up and down for as long as there is one - the
+    // dialling tone included, which plays before the room is up - and go back to
+    // whatever they did before when it ends. A call still ringing to be answered
+    // is left to the ringer volume, which is what those keys should quiet.
+    val callSounding = live != null && live.status != CallStatus.ENDED && !ringingHere
+    DisposableEffect(callSounding) {
+        val activity = context.activity()
+        if (floating || !callSounding || activity == null) return@DisposableEffect onDispose { }
+        activity.volumeControlStream = android.media.AudioManager.STREAM_VOICE_CALL
+        onDispose {
+            activity.volumeControlStream = android.media.AudioManager.USE_DEFAULT_STREAM_TYPE
+        }
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            CallWindow.showing(false)
-            CallWindow.inCall(false)
+            // The panel never set these, and they are the app's to clear.
+            if (!floating) {
+                CallWindow.showing(false)
+                CallWindow.inCall(false)
+            }
         }
     }
 
@@ -783,6 +851,7 @@ fun IqApp(
         CallEngine.micOn,
         CallAudio.route
     ) {
+        if (floating) return@LaunchedEffect
         context.activity()?.updateCallPipParams(
             autoEnter = CallWindow.callOnScreen || CallWindow.callRunning
         )
@@ -818,7 +887,12 @@ fun IqApp(
     // the system that back would finish the activity - which is the one exit that
     // never reaches `onUserLeaveHint` either, so the call would go with no window
     // and no screen.
-    BackHandler(enabled = nav.canGoBack || CallWindow.callRunning) {
+    BackHandler(enabled = nav.canGoBack || (CallWindow.callRunning && !floating)) {
+        // In the panel back is only navigation; at the root the panel closes.
+        if (floating) {
+            nav.pop()
+            return@BackHandler
+        }
         if (minimisable && live != null) {
             context.activity()?.enterCallPip()
             // Put aside by name, so the routing effect reads this as a call the
@@ -896,6 +970,10 @@ fun IqApp(
         live?.let { running ->
             if (barUp) {
                 OngoingCallBar(running) {
+                    if (floating) {
+                        onHandOff()
+                        return@OngoingCallBar
+                    }
                     setAside = null
                     nav.push(
                         if (running.type == CallType.VIDEO) Route.VideoCall
@@ -913,7 +991,15 @@ fun IqApp(
          * stopped accepting, and whose messages and pictures must not stay behind
          * for whoever signs in next.
          */
+        // What the home screen remembers while a chat is open over it: the chat
+        // list's scroll above all. The route swap takes Home out of composition
+        // and a plain `remember` goes with it, so coming back started the list
+        // from the top again; kept here, it comes back where it was left.
+        val homeState = rememberSaveableStateHolder()
+
         val signOut: () -> Unit = {
+            // The next account starts at the top of its own list.
+            homeState.removeState(HOME_STATE_KEY)
             Telemetry.loggedOut()
             // Before the session goes: unregistering needs the token it
             // is about to discard, and without it this account keeps
@@ -962,10 +1048,14 @@ fun IqApp(
                 com.iqsocial.iq_message.chatheads.ChatHeadStateManager.clear()
                 com.iqsocial.iq_message.chatheads.ChatHeadService.stop(context)
             }
-            ReelsFeed.clear()
+            ReelsFeed.clear(context)
+            com.iqsocial.iq_message.ui.screens.CallsCache.clear()
+            com.iqsocial.iq_message.ui.screens.RewardsCache.clear()
             ChatSocket.disconnect()
             SocketAlerts.stop()
             nav.replaceAll(Route.Login)
+            // Signed out from the panel: the login is the app's to show.
+            if (floating) onHandOff()
         }
 
         AnimatedContent(
@@ -1067,6 +1157,7 @@ fun IqApp(
                 )
 
                 Route.Home -> {
+                    homeState.SaveableStateProvider(HOME_STATE_KEY) {
                     HomeShell(
                         tab = tab,
                         onTabChange = { tab = it },
@@ -1096,6 +1187,7 @@ fun IqApp(
                         onLogOut = signOut,
                         onDeleteAccount = { nav.push(Route.DeleteAccount) }
                     )
+                    }
 
                     // Signing in is the moment the address book becomes useful, so the
                     // ask happens here rather than behind the People tab. Behind
@@ -1103,7 +1195,7 @@ fun IqApp(
                     // list is what a call ringing on a locked phone composes on its
                     // way to the call screen - where a dialog has no window to open
                     // in and crashes rather than appearing.
-                    if (inFront) ContactsAccessGate()
+                    if (inFront && !floating) ContactsAccessGate()
                 }
 
                 Route.QrCode -> QrScreen(
@@ -1315,8 +1407,10 @@ fun IqApp(
      * something reads it, so it is shown the moment there is somebody to show it to.
      */
     if (inFront) {
-        CallCenter.error?.let { why ->
-            CallProblem(why) { CallCenter.dismissError() }
+        if (!floating) {
+            CallCenter.error?.let { why ->
+                CallProblem(why) { CallCenter.dismissError() }
+            }
         }
     }
 
@@ -1354,7 +1448,7 @@ fun IqApp(
      * Last, with the other overlays, which is what puts it on top: this composable
      * has no container of its own, so its children stack in the order written.
      */
-    if (CallWindow.inPip && !nav.current.isCall) CallPipScreen()
+    if (CallWindow.inPip && !nav.current.isCall && !floating) CallPipScreen()
 }
 
 /**
@@ -1502,3 +1596,6 @@ private fun HomeShell(
         )
     }
 }
+
+/** The home screen's key in the holder that keeps it across a chat. */
+private const val HOME_STATE_KEY = "home"

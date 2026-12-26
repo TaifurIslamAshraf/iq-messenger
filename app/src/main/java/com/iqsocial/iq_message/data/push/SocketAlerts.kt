@@ -116,6 +116,11 @@ object SocketAlerts {
         // you what you just did.
         if (message.senderUid.isBlank() || message.senderUid == myUid) return
 
+        // A voice note: its first seconds fetched now, so a tap plays at once.
+        if (message.type == "voice") {
+            com.iqsocial.iq_message.data.media.VoicePlayer.prefetch(context, session.token, message.id)
+        }
+
         // Who this is, learned while the list still has it - the invalidation two
         // lines down empties it. Cheap and synchronous, so it costs nothing to do
         // for a message that turns out not to need announcing.
@@ -180,7 +185,8 @@ object SocketAlerts {
             conversationId = message.conversationId,
             title = if (hide) anonymous else peer?.fullname.orEmpty().ifBlank { anonymous },
             avatarUrl = if (hide) null else peer?.profilePicture,
-            text = bodyFor(message, preview)
+            text = bodyFor(message, preview),
+            peerUid = message.senderUid
         )
 
         if (headInstead) {

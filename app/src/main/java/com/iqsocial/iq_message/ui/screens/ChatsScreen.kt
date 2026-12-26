@@ -41,6 +41,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -176,6 +178,38 @@ fun ChatsScreen(
     val rows = ChatRepository.conversations
 
     val listState = rememberLazyListState()
+
+    // The list stays where it was when a message comes in.
+    //
+    // LazyColumn holds its place by the key of the row at the top of the screen.
+    // That is right when a conversation further down jumps to the top - the rows on
+    // screen stay put - but when the row at the top of the screen is the one that
+    // got the message, the list followed it all the way up, and somebody scrolled
+    // down to find a chat was thrown back to the top. Then the place is held by
+    // position instead, asked for before the new order is laid out.
+    val leading = (if (onOpenReel != null) 1 else 0) +
+        (if (onOpenRequests != null && !archived && Invites.total > 0) 1 else 0)
+    val holdAt = remember(rows) {
+        // Read without subscribing: this screen must not recompose on every scroll.
+        Snapshot.withoutReadObservation {
+            val index = listState.firstVisibleItemIndex
+            val key = listState.layoutInfo.visibleItemsInfo.firstOrNull()?.key
+            val now = rows.indexOfFirst { it.id == key }
+            if (index > 0 && now >= 0 && now + leading < index) {
+                intArrayOf(index, listState.firstVisibleItemScrollOffset)
+            } else {
+                null
+            }
+        }
+    }
+    SideEffect {
+        holdAt?.let {
+            if (it[0] >= 0) {
+                listState.requestScrollToItem(it[0], it[1])
+                it[0] = -1
+            }
+        }
+    }
 
     /**
      * The next page of conversations, as the end of the list comes into view.

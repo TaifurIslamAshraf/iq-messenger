@@ -73,7 +73,8 @@ fun standingOf(
     call: ChatCall?,
     joined: Boolean,
     reconnecting: Boolean = false,
-    poor: Boolean = false
+    poor: Boolean = false,
+    peerLost: Boolean = false
 ): CallStanding = when {
     call == null -> CallStanding("Call ended", connected = false)
 
@@ -114,6 +115,11 @@ fun standingOf(
     // a screen that reads "Connected" over silence - and the person hangs up and
     // calls back, which is the one thing that makes it worse.
     reconnecting -> CallStanding("Reconnecting", connected = false)
+
+    // Theirs dropped instead. Said for the same reason: a timer running over a call
+    // nobody can hear is the screen saying the opposite of what is happening. Ended
+    // from here if they do not come back - see CallEngine.peerLost.
+    peerLost -> CallStanding("Their connection dropped", connected = false)
 
     // Up, but barely. Not acted on: whether a bad line is worth staying on is the
     // person's call, and an app that dropped it for them would be ending calls that

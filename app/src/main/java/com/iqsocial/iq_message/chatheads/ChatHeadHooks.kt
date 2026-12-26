@@ -28,7 +28,9 @@ object ChatHeadHooks {
         conversationId: String,
         title: String,
         avatarUrl: String?,
-        text: String?
+        text: String?,
+        /** Who wrote, for the online dot. */
+        peerUid: String? = null
     ): Boolean {
         try {
             if (!shouldShowHead(context, conversationId)) return false
@@ -36,7 +38,8 @@ object ChatHeadHooks {
                 conversationId = conversationId,
                 title = title,
                 avatarUrl = avatarUrl?.takeIf { it.isNotBlank() },
-                text = text
+                text = text,
+                peerUid = peerUid
             )
             ChatHeadService.start(context)
         } catch (t: Throwable) {

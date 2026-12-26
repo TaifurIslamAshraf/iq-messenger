@@ -18,6 +18,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -27,6 +32,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.min
 import com.iqsocial.iq_message.data.Person
+import com.iqsocial.iq_message.data.auth.SessionStore
+import com.iqsocial.iq_message.data.chat.ChatRepository
+import com.iqsocial.iq_message.data.people.PeopleRepository
+import com.iqsocial.iq_message.data.remote.ApiResult
+import com.iqsocial.iq_message.data.remote.PeopleApi
 import com.iqsocial.iq_message.data.call.CallCenter
 import com.iqsocial.iq_message.data.call.CallEngine
 import com.iqsocial.iq_message.data.remote.ChatPerson
@@ -77,6 +87,14 @@ fun CallGrid(
     modifier: Modifier = Modifier
 ) {
     val d = IqTheme.dimens
+    // Everybody's name and face looked up as soon as they are in the room - from
+    // this phone's copy first, so it is there at once - rather than waiting for the
+    // call object to list them, which is what made the tiles late.
+    val context = LocalContext.current
+    val token = remember { SessionStore(context).token }
+    val uids = feeds.map { it.uid }
+    LaunchedEffect(uids) { CallFaces.ensure(token, uids) }
+
     val tiles: List<GridTile> = feeds.map { GridTile.Them(it) } +
         listOfNotNull(me?.let { GridTile.Me(it) })
     val rows = tiles.chunked(2)
@@ -145,11 +163,14 @@ private fun TileFor(tile: GridTile, modifier: Modifier) {
             if (CallEngine.cameraOn && video != null) {
                 Box(Modifier.fillMaxSize()) {
                     // Mirrored on the front lens only, as the floating view is.
-                    CallVideo(
-                        track = video,
-                        modifier = Modifier.fillMaxSize(),
-                        mirror = CallEngine.frontCamera
-                    )
+                    // Made again once the camera has settled - see selfViewEpoch.
+                    key(CallEngine.selfViewEpoch) {
+                        CallVideo(
+                            track = video,
+                            modifier = Modifier.fillMaxSize(),
+                            mirror = CallEngine.frontCamera
+                        )
+                    }
                     FlipButton(
                         Modifier
                             .align(Alignment.BottomCenter)
@@ -189,21 +210,69 @@ private fun FlipButton(modifier: Modifier = Modifier) {
 }
 
 /**
- * Their picture, from what the call already says about who is on it.
+ * Their picture: from the call if it lists them, else from anywhere else this
+ * phone already knows them - a chat, the people list, a profile fetched for this
+ * call.
  *
- * The room knows identities and names, not faces; the call object carries the
- * people, so a voice call's tiles show faces rather than a column of initials.
+ * The room knows identities and names, not faces, and the call object fills in its
+ * people some time after the room is joined - so on its own it left a column of
+ * initials, and blank names, for the first seconds of every group call.
  */
-private fun photoOf(uid: String): String = personOf(uid)?.profilePicture.orEmpty()
+private fun photoOf(uid: String): String =
+    personOf(uid)?.profilePicture?.takeIf { it.isNotBlank() }
+        ?: CallFaces.known[uid]?.second?.takeIf { it.isNotBlank() }
+        ?: ""
 
-/** Their name, from the room or, where the room was given none, from the call. */
+/** Their name: the room's, the call's, or any other this phone has for them. */
 private fun nameOf(feed: CallEngine.RemoteFeed): String =
-    feed.name.ifBlank { personOf(feed.uid)?.fullname.orEmpty() }
+    feed.name.takeIf { it.isNotBlank() }
+        ?: personOf(feed.uid)?.fullname?.takeIf { it.isNotBlank() }
+        ?: CallFaces.known[feed.uid]?.first?.takeIf { it.isNotBlank() }
+        ?: PeopleRepository.listedName(feed.uid)
+        ?: ""
 
+/** Who [uid] is, from the call, a chat with them, or the people list. */
 private fun personOf(uid: String): ChatPerson? {
-    val call = CallCenter.call ?: return null
-    return (call.participants.mapNotNull { it.person } + listOfNotNull(call.peer))
-        .firstOrNull { it.uid == uid }
+    if (uid.isBlank()) return null
+    CallCenter.call?.let { call ->
+        (call.participants.mapNotNull { it.person } + listOfNotNull(call.peer))
+            .firstOrNull { it.uid == uid && it.fullname.isNotBlank() }
+            ?.let { return it }
+    }
+    ChatRepository.conversations.firstNotNullOfOrNull { c -> c.peer?.takeIf { it.uid == uid } }
+        ?.let { return it }
+    return PeopleRepository.people.firstOrNull { it.uid == uid }?.person
+}
+
+/**
+ * Names and faces of people on a call that nothing else on this phone knew,
+ * fetched once each: the copy this phone kept of their profile first, the server
+ * after. Kept for the life of the process, as small as a call is.
+ */
+private object CallFaces {
+    val known = mutableStateMapOf<String, Pair<String, String>>()
+    private val asked = mutableSetOf<String>()
+
+    suspend fun ensure(token: String?, uids: List<String>) {
+        val wanted = uids.filter {
+            it.isNotBlank() && it !in known && !asked.contains(it) &&
+                personOf(it)?.profilePicture.isNullOrBlank()
+        }
+        if (wanted.isEmpty()) return
+        asked += wanted
+        wanted.forEach { uid ->
+            runCatching { PeopleApi.cachedProfile(uid) }.getOrNull()?.let {
+                known[uid] = it.fullname to it.profilePicture
+            }
+        }
+        if (token.isNullOrBlank()) return
+        wanted.forEach { uid ->
+            val result = runCatching { PeopleApi.profile(token, uid) }.getOrNull()
+            if (result is ApiResult.Success) {
+                known[uid] = result.data.fullname to result.data.profilePicture
+            }
+        }
+    }
 }
 
 /** One person: their picture, their name, and a ring while they talk. */
@@ -216,6 +285,8 @@ private fun CallTile(
 ) {
     val d = IqTheme.dimens
     val speaking = uid in CallEngine.speaking
+    // Their line is gone: said on their tile, since the rest of the call is fine.
+    val lost = uid in CallEngine.lostPeers
 
     Box(
         modifier
@@ -234,6 +305,21 @@ private fun CallTile(
         contentAlignment = Alignment.Center
     ) {
         content()
+
+        if (lost) {
+            Text(
+                "Connection lost",
+                style = MaterialTheme.typography.bodySmall,
+                color = Color.White,
+                maxLines = 1,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(d.gapXs)
+                    .clip(RoundedCornerShape(d.radiusSm))
+                    .background(Color.Black.copy(alpha = 0.6f))
+                    .padding(horizontal = d.gapXs)
+            )
+        }
 
         if (name.isNotBlank()) {
             Text(

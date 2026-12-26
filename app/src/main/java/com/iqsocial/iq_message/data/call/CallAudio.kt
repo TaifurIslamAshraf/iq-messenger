@@ -47,6 +47,14 @@ object CallAudio {
     /** What was last asked for, so a device appearing mid-call can be obeyed. */
     private var wanted: Route = Route.EARPIECE
 
+    /**
+     * Between [begin] and [end]. An outgoing call begins the session before its
+     * room exists - so the dialling tone already plays as a call - and the room
+     * begins it again when it joins; the second must not take the call's own mode
+     * for the one to go back to.
+     */
+    private var active = false
+
     /** True while something worn or plugged in is available, for the UI to offer it. */
     var headsetAvailable by mutableStateOf(false)
         private set
@@ -97,11 +105,21 @@ object CallAudio {
      */
     fun begin(context: Context, route: Route) {
         val audio = manager ?: return
-        previousMode = audio.mode
-        takeFocus()
+        if (!active) {
+            previousMode = audio.mode
+            takeFocus()
+            active = true
+        }
         runCatching { audio.mode = AudioManager.MODE_IN_COMMUNICATION }
         watchDevices(context)
         apply(context, route)
+    }
+
+    /** Where a call starts: a headset if one is on, the speaker for video, else the ear. */
+    fun defaultRoute(context: Context, video: Boolean): Route = when {
+        headsetAttached(context) -> Route.BLUETOOTH
+        video -> Route.SPEAKER
+        else -> Route.EARPIECE
     }
 
     /**
@@ -176,6 +194,7 @@ object CallAudio {
             audio.mode = previousMode
         }
         dropFocus()
+        active = false
         headsetAvailable = false
         headsetIsWireless = false
         route = Route.EARPIECE

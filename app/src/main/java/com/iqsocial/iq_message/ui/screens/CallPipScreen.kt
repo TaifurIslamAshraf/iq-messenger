@@ -165,11 +165,12 @@ fun CallPipScreen() {
                 val standing = standingOf(
                     call,
                     joined = CallEngine.connected,
-                    reconnecting = CallEngine.reconnecting
+                    reconnecting = CallEngine.reconnecting,
+                    peerLost = CallEngine.peerLost
                 )
                 Spacer(Modifier.height(d.gapXs))
                 Text(
-                    if (seconds > 0) formatDuration(seconds) else standing.label,
+                    if (seconds > 0 && standing.connected) formatDuration(seconds) else standing.label,
                     style = MaterialTheme.typography.bodySmall,
                     color = Color.White.copy(alpha = 0.7f),
                     maxLines = 1,

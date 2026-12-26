@@ -9,6 +9,8 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.view.WindowManager
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
@@ -31,6 +33,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -114,15 +117,26 @@ fun rememberDarkSurroundings(active: Boolean): Boolean {
  * By the light sensor's reading, smoothed, on a log scale: light is perceived that
  * way, and a room going from 100 to 50 lux looks about as much darker as one
  * going from 20 to 10. Nothing at [BRIGHT_LUX] and above; the most at [DIM_LUX]
- * and below. The ring light raises the reading itself, so with it on, this backs
- * off by itself rather than lifting a face that is already lit.
+ * and below.
+ *
+ * The most is small - [MAX_LIFT] - and smaller again, [RING_LIFT_CAP], while the
+ * ring light is on: the screen is lighting the face then, and lifting the picture
+ * on top of real light only lifts the grain. The cap eases between the two rather
+ * than jumping, so switching the light does not flash the picture.
  *
  * A phone with no light sensor gets nothing: guessing would brighten every call
  * in daylight too.
  */
 @Composable
-fun AutoLowLightLift(active: Boolean) {
+fun AutoLowLightLift(active: Boolean, ringOn: Boolean) {
     val context = LocalContext.current
+    val cap by animateFloatAsState(
+        targetValue = if (ringOn) RING_LIFT_CAP else MAX_LIFT,
+        animationSpec = tween(CAP_EASE_MS),
+        label = "lift cap"
+    )
+    /** How dark the room is, 0 (fine) to 1 (very dark); below zero until the sensor speaks. */
+    var darkness by remember { mutableFloatStateOf(-1f) }
     DisposableEffect(active) {
         if (!active) return@DisposableEffect onDispose { }
         val sensors = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
@@ -133,10 +147,7 @@ fun AutoLowLightLift(active: Boolean) {
             override fun onSensorChanged(event: SensorEvent) {
                 val lux = event.values.firstOrNull() ?: return
                 smoothed = if (smoothed < 0f) lux else smoothed + (lux - smoothed) * LUX_SMOOTHING
-                val lift = liftFor(smoothed)
-                if (kotlin.math.abs(lift - CameraLook.autoLift) > 0.02f) CameraLook.setAutoLift(lift)
-                // And the camera itself asked for more exposure, by the same measure.
-                livekit.org.webrtc.TunedCamera2Capturer.setLowLight(lift / MAX_LIFT)
+                darkness = darknessFor(smoothed)
             }
 
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
@@ -144,27 +155,47 @@ fun AutoLowLightLift(active: Boolean) {
         sensors.registerListener(listener, light, SensorManager.SENSOR_DELAY_NORMAL)
         onDispose {
             sensors.unregisterListener(listener)
+            darkness = -1f
             CameraLook.setAutoLift(0f)
             livekit.org.webrtc.TunedCamera2Capturer.setLowLight(0f)
         }
     }
+    // Applied here rather than in the listener, so the cap easing down as the ring
+    // light goes on reaches the picture as it eases, not at the sensor's next word.
+    LaunchedEffect(active, darkness, cap) {
+        if (!active || darkness < 0f) return@LaunchedEffect
+        val lift = darkness * cap
+        CameraLook.setAutoLift(lift)
+        // And the camera itself asked for more exposure, by the same measure: its
+        // full ask at MAX_LIFT, half of it under the ring light.
+        livekit.org.webrtc.TunedCamera2Capturer.setLowLight(lift / MAX_LIFT)
+    }
 }
 
-private fun liftFor(lux: Float): Float {
+private fun darknessFor(lux: Float): Float {
     if (lux >= BRIGHT_LUX) return 0f
-    if (lux <= DIM_LUX) return MAX_LIFT
+    if (lux <= DIM_LUX) return 1f
     val span = kotlin.math.ln(BRIGHT_LUX) - kotlin.math.ln(DIM_LUX)
-    return MAX_LIFT * ((kotlin.math.ln(BRIGHT_LUX) - kotlin.math.ln(lux)) / span)
+    return (kotlin.math.ln(BRIGHT_LUX) - kotlin.math.ln(lux)) / span
 }
 
 /** At and above this, the camera needs no help. */
-private const val BRIGHT_LUX = 150f
+private const val BRIGHT_LUX = 120f
 
 /** At and below this, the most help there is. */
 private const val DIM_LUX = 8f
 
-/** As far as the picture is lifted, which is where the old slider was usually left. */
-private const val MAX_LIFT = 0.42f
+/**
+ * As far as the picture is lifted. Was 0.42, which lifted the shadows' grain with
+ * the face; see [CameraLook.MAX_AUTO_LIFT], which holds the same line.
+ */
+private const val MAX_LIFT = 0.24f
+
+/** As far as it is lifted while the ring light is lighting the face. */
+private const val RING_LIFT_CAP = 0.12f
+
+/** How long the cap takes to ease when the ring light is switched. */
+private const val CAP_EASE_MS = 800
 
 /** How quickly the lift follows the sensor: slowly, so a passing hand is not a flicker. */
 private const val LUX_SMOOTHING = 0.15f
