@@ -11,15 +11,15 @@ class CollectedNoteTest {
     @Test
     fun `shows the success rate to two decimals, as IQ Social does`() {
         assertEquals("87.42%", percentOf(87.42))
-        assertEquals("0.04%", percentOf(0.04))
+        assertEquals("0.02%", percentOf(0.02))
         assertEquals("100.00%", percentOf(100.0))
     }
 
     @Test
     fun `says what a collect added to the stars and the success rate`() {
-        val note = collectedNote(CollectResult(stars = 1200, rateGained = 0.04, ratePercent = 87.46))
+        val note = collectedNote(CollectResult(stars = 1200, rateGained = 0.02, ratePercent = 87.44))
 
-        assertEquals("+1,200 ★ collected. Success rate +0.04%, now 87.46%.", note)
+        assertEquals("+1,200 ★ collected. Success rate +0.02%, now 87.44%.", note)
     }
 
     @Test

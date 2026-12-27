@@ -58,9 +58,9 @@ class RewardsTodayTest {
 
     @Test
     fun `reads the success rate and what each collect adds to it`() {
-        val read = today("", "{}", """"success_rate":{"percentage":87.42,"per_collect":0.04},""")
+        val read = today("", "{}", """"success_rate":{"percentage":87.42,"per_collect":0.02},""")
 
-        assertEquals(SuccessRate(percentage = 87.42, perCollect = 0.04), read.successRate)
+        assertEquals(SuccessRate(percentage = 87.42, perCollect = 0.02), read.successRate)
     }
 
     @Test
@@ -75,10 +75,10 @@ class CollectResultTest {
     @Test
     fun `reads the stars and the success rate's gain`() {
         val read = CollectResult.from(
-            JSONObject("""{"points":10,"success_rate":{"gained":0.04,"percentage":87.46}}""")
+            JSONObject("""{"points":10,"success_rate":{"gained":0.02,"percentage":87.44}}""")
         )
 
-        assertEquals(CollectResult(stars = 10, rateGained = 0.04, ratePercent = 87.46), read)
+        assertEquals(CollectResult(stars = 10, rateGained = 0.02, ratePercent = 87.44), read)
     }
 
     @Test
