@@ -529,6 +529,9 @@ object CallCenter {
         // Before anything else can go wrong: a proximity lock left held is a phone
         // whose screen never comes back on.
         CallScreenLock.release()
+        // The processor and Wi-Fi with it, now rather than when the service gets
+        // round to stopping. [CallService] took them, and lets go again as it dies.
+        CallScreenLock.releaseActive()
         CallService.stop()
         context?.let { RingingNotification.hide(it) } ?: ringingContext?.let {
             RingingNotification.hide(it)

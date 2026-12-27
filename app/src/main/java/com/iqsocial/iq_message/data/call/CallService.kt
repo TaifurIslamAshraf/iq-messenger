@@ -84,12 +84,21 @@ class CallService : Service() {
         // picture most of all - is a window in which the app is killed for silence.
         post(first = true)
         watch()
+        // Taken here and nowhere else, so the locks never exist without the service
+        // whose end releases them. Only for a call this phone is in: one that ended
+        // before the service got going, or is still ringing here, holds nothing.
+        if (CallCenter.call?.isLive == true && !CallCenter.ringingHere) {
+            CallScreenLock.holdActive(this)
+        }
         // Not sticky: a call the system had to kill is over, and bringing the service
         // back without a room to attach it to would show a notification for nothing.
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        // First, and whatever the reason: `CallCenter.finish` has normally done this
+        // already, and this is for every way of stopping that does not go through it.
+        CallScreenLock.releaseActive()
         scope.cancel()
         // The system takes down a service's own notification with the service, so
         // this is the belt to that brace: whatever route the last post went by, a
