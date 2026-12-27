@@ -162,7 +162,7 @@ data class TransferOffer(
     val vatPercent: Double,
     val vatCoins: Int,
     val coinsNet: Int,
-    /** "100 ★ = 10 coins". */
+    /** "1,000 ★ = 500 coins". */
     val rateStars: Int,
     val rateCoins: Int,
     val canTransfer: Boolean,

@@ -397,7 +397,7 @@ private fun Sent(
     }
 }
 
-/** "100 ★ = 10 coins". */
+/** "1,000 ★ = 500 coins". */
 @Composable
 private fun RatePill(offer: TransferOffer) {
     val d = IqTheme.dimens
