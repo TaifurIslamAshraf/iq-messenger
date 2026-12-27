@@ -2,6 +2,8 @@ package com.iqsocial.iq_message.data.reels
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.os.SystemClock
+import android.util.Log
 import android.os.PowerManager
 import androidx.annotation.OptIn
 import androidx.compose.runtime.getValue
@@ -9,6 +11,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
@@ -23,10 +26,12 @@ import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.preload.DefaultPreloadManager
 import androidx.media3.exoplayer.source.preload.TargetPreloadStatusControl
+import androidx.media3.exoplayer.upstream.DefaultAllocator
 import com.iqsocial.iq_message.data.remote.Reel
 import java.io.File
 
@@ -72,9 +77,11 @@ object ReelCache {
  * attached to their own page, prepared and holding their first frame. A swipe
  * only says "play" to a player that is already showing its picture.
  *
- * Further ahead than that, Media3's `DefaultPreloadManager` downloads the next
- * reels into [ReelCache], so when a player is given one of them it reads it from
- * disk.
+ * Further ahead than that, Media3's `DefaultPreloadManager` loads the start of
+ * the next reels - five ahead in all, a few seconds each, see [budgetFor]. The
+ * players are built by the same manager and are handed its own preloaded source
+ * for a reel, so what was loaded ahead is played straight from memory; it is also
+ * written to [ReelCache], which is what a reel come back to reads from.
  */
 @OptIn(UnstableApi::class)
 class ReelSession(context: Context) {
@@ -87,6 +94,10 @@ class ReelSession(context: Context) {
 
     @Volatile
     private var budget: List<Long> = emptyList()
+
+    /** When the reel now playing was chosen, for [listenerFor]'s timing line. */
+    @Volatile
+    private var chosenAt = 0L
 
     /**
      * How much of a reel to download ahead, by how far ahead of the playing one
@@ -106,16 +117,34 @@ class ReelSession(context: Context) {
                 ?.let { DefaultPreloadManager.PreloadStatus.specifiedRangeLoaded(it) }
         }
 
-    private val preload: DefaultPreloadManager =
+    /**
+     * One for the preload manager and every player: they share its memory, and it
+     * knows which player is playing - see [ReelLoadControl].
+     */
+    private val loadControl = ReelLoadControl {
+        (budget.firstOrNull() ?: WAITING_FALLBACK_MS) * 1_000
+    }
+
+    /**
+     * Builds the preload manager and the players alike, so they share a playback
+     * thread, a bandwidth estimate and track selection - which is what lets a
+     * player take over a reel the manager preloaded, at the same quality, instead
+     * of starting it again.
+     */
+    private val builder =
         DefaultPreloadManager.Builder(app, control)
             .setMediaSourceFactory(DefaultMediaSourceFactory(cachedSource(app)))
-            .setLoadControl(reelLoadControl())
-            .build()
+            .setLoadControl(loadControl)
+
+    private val preload: DefaultPreloadManager = builder.build()
 
     /** A player and the reel it holds, if any. */
     private class Slot(val player: ExoPlayer) {
         var reel: String? = null
         var index: Int = -1
+
+        /** Stopped by [startNow] mid-swipe; put back to its start once at rest. */
+        var rewind = false
     }
 
     /**
@@ -145,10 +174,8 @@ class ReelSession(context: Context) {
     private val slots: List<Slot> = List(POOL) { Slot(newPlayer()) }
 
     private fun newPlayer(): ExoPlayer =
-        ExoPlayer.Builder(app)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(cachedSource(app)))
-            .setLoadControl(reelLoadControl())
-            .build()
+        // The manager's builder sets the source factory and the load control too.
+        builder.buildExoPlayer()
             .apply {
                 // Reels loop until swiped away, which is what a reel is.
                 repeatMode = Player.REPEAT_MODE_ONE
@@ -181,6 +208,19 @@ class ReelSession(context: Context) {
         ) {
             val drawn = reelOf(eventTime, window) ?: return
             if (slots.any { it.player === player && it.reel == drawn }) ready[drawn] = true
+        }
+
+        /**
+         * How long a reel took to start once it was swiped to, in the log as
+         * `ReelTiming`: the number to look at when a reel feels slow, and whether
+         * its first frame was already up when it was chosen.
+         */
+        override fun onIsPlayingChanged(eventTime: AnalyticsListener.EventTime, isPlaying: Boolean) {
+            if (!isPlaying || chosenAt == 0L) return
+            val reel = reelOf(eventTime, window) ?: return
+            val took = SystemClock.elapsedRealtime() - chosenAt
+            chosenAt = 0L
+            Log.i("ReelTiming", "reel $reel playing ${took}ms after it was chosen")
         }
 
         override fun onVideoSizeChanged(
@@ -287,15 +327,46 @@ class ReelSession(context: Context) {
             if (slot.reel == reel.id) {
                 if (player.playbackState == Player.STATE_IDLE) player.prepare()
                 player.playWhenReady = true
-            } else if (player.playWhenReady) {
+            } else if (player.playWhenReady || slot.rewind) {
                 player.playWhenReady = false
                 // From the start when it is come back to, as a reel is.
                 player.seekTo(0)
             }
+            slot.rewind = false
         }
 
         preload.invalidate()
     }
+
+    /**
+     * Starts the reel at [index] the moment a swipe is let go of towards it, while
+     * its page is still sliding in - if a player already holds it, as the next and
+     * the last one's always do. Nothing else: the rest is [playAt]'s, once the page
+     * is at rest, so the slide itself has nothing to wait on.
+     */
+    fun startNow(index: Int, reels: List<Reel>) {
+        val reel = reels.getOrNull(index) ?: return
+        if (index != timed) {
+            timed = index
+            chosenAt = SystemClock.elapsedRealtime()
+            Log.i("ReelTiming", "reel ${reel.id} chosen, first frame ready: ${ready[reel.id] == true}")
+        }
+        val slot = slots.firstOrNull { it.reel == reel.id } ?: return
+        current = index
+        slot.index = index
+        slots.forEach { other ->
+            if (other !== slot && other.player.playWhenReady) {
+                // Only quietened here; seeking it back would decode a frame now.
+                other.player.playWhenReady = false
+                other.rewind = true
+            }
+        }
+        if (slot.player.playbackState == Player.STATE_IDLE) slot.player.prepare()
+        slot.player.playWhenReady = true
+    }
+
+    /** The reel last timed, so a reel is timed once per arrival. */
+    private var timed = -1
 
     private fun assign(slot: Slot, reel: Reel, index: Int) {
         val item = items[reel.id] ?: return
@@ -306,7 +377,10 @@ class ReelSession(context: Context) {
         slot.reel = reel.id
         slot.index = index
         slot.player.playWhenReady = false
-        slot.player.setMediaItem(item)
+        // The manager's own source for the reel, with whatever it preloaded: the
+        // player takes that over rather than asking the network again.
+        val source = runCatching { preload.getMediaSource(item) }.getOrNull()
+        if (source != null) slot.player.setMediaSource(source) else slot.player.setMediaItem(item)
         slot.player.prepare()
         players[reel.id] = slot.player
     }
@@ -350,14 +424,18 @@ class ReelSession(context: Context) {
                 .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
         /**
-         * How far ahead to load, decided by what the phone is on.
+         * How far ahead to load, decided by what the phone is on: five reels
+         * ahead, a few seconds from the start of each. The reels carry no length,
+         * so seconds are what can be asked for. A few seconds is what a reel needs
+         * to start the instant it is swiped to; the rest loads while it plays.
          *
-         * - **Wi-Fi** (or any unmetered network): the next reel to 10 seconds, the
-         *   one after to 4, the third to 2. The next one is the one most likely to
-         *   be swiped to, so it gets the most; the third is barely more than its
-         *   first frame. About half the data of loading all three to 10 seconds,
-         *   for the same instant start on the reel that is actually opened next.
-         * - **Mobile data, or battery saver on**: only the next one, to 5 seconds.
+         * The first entry is the next reel. It is not the preload manager's: it has
+         * a player of its own, holding its first frame, and the entry is how much
+         * that waiting player loads - see [ReelLoadControl].
+         *
+         * - **Wi-Fi** (or any unmetered network): 5, 5, 4, 4 and 3 seconds of the
+         *   1st to 5th reel ahead.
+         * - **Mobile data, or battery saver on**: 4, 4, 3, 3 and 3 seconds.
          * - **Data Saver on**: nothing ahead at all. The person has said what they
          *   want from their data allowance, and a reel that starts a moment late is
          *   the honest price of that.
@@ -374,41 +452,52 @@ class ReelSession(context: Context) {
             return if (network.isActiveNetworkMetered || saving) SPARING else GENEROUS
         }
 
-        val GENEROUS = listOf(10_000L, 4_000L, 2_000L)
+        val GENEROUS = listOf(5_000L, 5_000L, 4_000L, 4_000L, 3_000L)
 
         /**
-         * Two ahead on mobile data, not one.
+         * Five ahead on mobile data too, each to a little less.
          *
-         * With one, a second swipe in quick succession landed on a reel nothing
-         * had touched - manifest, playlist, first segment, all from cold - and on
-         * a fast 4.5G connection that was still well over a second of nothing.
-         * The second reel gets less than the first because it is less likely to
-         * be reached, and a few seconds is all it needs to start at once.
+         * With one ahead, a second swipe in quick succession landed on a reel
+         * nothing had touched - manifest, playlist, first segment, all from cold -
+         * and on a fast 4.5G connection that was still well over a second of
+         * nothing.
          */
-        val SPARING = listOf(5_000L, 3_000L)
+        val SPARING = listOf(4_000L, 4_000L, 3_000L, 3_000L, 3_000L)
 
-        /**
-         * When playback may start, and how far ahead the playing reel buffers.
-         *
-         * Media3's defaults are for long-form video: it waits for 2.5 seconds of
-         * picture before starting, and buffers up to 50 seconds ahead. For a reel
-         * the first is the whole problem - a reel that was not preloaded sat
-         * blank while two and a half seconds downloaded, even on a connection
-         * that could deliver the first half-second almost at once. Half a second
-         * is enough to start on; the reel keeps loading while it plays.
-         *
-         * The ceiling comes down too. A reel is seconds long and loops, and
-         * fifty seconds buffered ahead of something swiped away after five is
-         * data downloaded for nothing.
-         */
-        fun reelLoadControl(): DefaultLoadControl =
-            DefaultLoadControl.Builder()
-                .setBufferDurationsMs(
-                    /* minBufferMs = */ 10_000,
-                    /* maxBufferMs = */ 20_000,
-                    /* bufferForPlaybackMs = */ 500,
-                    /* bufferForPlaybackAfterRebufferMs = */ 1_000
-                )
-                .build()
+        /** What a waiting player loads if there is no budget to say. */
+        const val WAITING_FALLBACK_MS = 4_000L
+    }
+}
+
+/**
+ * When a reel may start, and how much of it is loaded.
+ *
+ * Media3's defaults are for long-form video: it waits for 2.5 seconds of picture
+ * before starting, and buffers up to 50 seconds ahead. For a reel the first is the
+ * whole problem - a reel that was not preloaded sat blank while two and a half
+ * seconds downloaded, even on a connection that could deliver the first
+ * half-second almost at once. Half a second is enough to start on; the reel keeps
+ * loading while it plays, 10 to 20 seconds ahead.
+ *
+ * A player that is not playing - the reel either side, waiting at its first frame
+ * - stops at [waitingUs], a few seconds: enough to start the moment it is swiped
+ * to, without downloading the whole of a reel that may never be watched. Once it
+ * plays it loads on like the rest.
+ */
+@OptIn(UnstableApi::class)
+private class ReelLoadControl(private val waitingUs: () -> Long) : DefaultLoadControl(
+    DefaultAllocator(/* trimOnReset = */ true, C.DEFAULT_BUFFER_SEGMENT_SIZE),
+    /* minBufferMs = */ 10_000,
+    /* maxBufferMs = */ 20_000,
+    /* bufferForPlaybackMs = */ 500,
+    /* bufferForPlaybackAfterRebufferMs = */ 1_000,
+    /* targetBufferBytes = */ C.LENGTH_UNSET,
+    /* prioritizeTimeOverSizeThresholds = */ DefaultLoadControl.DEFAULT_PRIORITIZE_TIME_OVER_SIZE_THRESHOLDS,
+    /* backBufferDurationMs = */ DefaultLoadControl.DEFAULT_BACK_BUFFER_DURATION_MS,
+    /* retainBackBufferFromKeyframe = */ DefaultLoadControl.DEFAULT_RETAIN_BACK_BUFFER_FROM_KEYFRAME
+) {
+    override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean {
+        if (!parameters.playWhenReady && parameters.bufferedDurationUs >= waitingUs()) return false
+        return super.shouldContinueLoading(parameters)
     }
 }

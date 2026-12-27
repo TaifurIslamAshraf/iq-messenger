@@ -51,8 +51,7 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -74,19 +73,22 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.iqsocial.iq_message.IqApp
 import com.iqsocial.iq_message.MainActivity
 import com.iqsocial.iq_message.R
 import com.iqsocial.iq_message.data.AppStart
 import com.iqsocial.iq_message.data.call.CallCenter
 import com.iqsocial.iq_message.data.chat.ChatRepository
+import com.iqsocial.iq_message.data.chat.KnownPeople
 import com.iqsocial.iq_message.data.media.RemoteImage
 import com.iqsocial.iq_message.data.remote.CallType
 import com.iqsocial.iq_message.ui.screens.ChatScreen
-import com.iqsocial.iq_message.ui.screens.ChatsScreen
 import com.iqsocial.iq_message.ui.theme.Crimson
 import com.iqsocial.iq_message.ui.theme.IQMessageTheme
+import com.iqsocial.iq_message.ui.theme.OnlineGreen
 import com.iqsocial.iq_message.ui.theme.Paper
 
 /**
@@ -98,7 +100,7 @@ import com.iqsocial.iq_message.ui.theme.Paper
  * keyboard, the photo picker and the lifecycle all work as they do in the app,
  * which a window drawn by a service can never promise.
  *
- * It hosts the app's own [ChatScreen] and [ChatsScreen] unchanged, under a bar of
+ * It hosts the app's own [ChatScreen] and the whole app ([IqApp]) unchanged, under a bar of
  * the heads that are up. Tapping the dim, the active head or back closes it, and
  * the bubble comes back.
  */
@@ -115,6 +117,16 @@ class FloatingChatActivity : ComponentActivity() {
 
     /** Counts each opening from the bubble, so a window already up plays it again. */
     private var openings by mutableIntStateOf(0)
+
+    /**
+     * The chat open inside the app in the panel (the app's icon, then a chat). It
+     * gets a head in the bar like any other - without one, the bar showed nothing
+     * for the conversation on screen.
+     */
+    private var innerChat by mutableStateOf<String?>(null)
+
+    /** Counts the app's icon asking the app in the panel for its chat list. */
+    private var homeAsked by mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -135,6 +147,10 @@ class FloatingChatActivity : ComponentActivity() {
                     fromList = fromList,
                     flyFrom = flyFrom,
                     openings = openings,
+                    innerChat = innerChat,
+                    homeAsked = homeAsked,
+                    onChatShown = { showInner(it) },
+                    onAskHome = { homeAsked++ },
                     onOpen = { id, picked -> open(id, picked) },
                     onClose = { finish() },
                     onCall = { peer, type -> handOverForCall(peer, type) },
@@ -156,7 +172,7 @@ class FloatingChatActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        ChatHeadStateManager.setActive(openId)
+        ChatHeadStateManager.setActive(openId ?: innerChat)
     }
 
     override fun onStop() {
@@ -165,17 +181,29 @@ class FloatingChatActivity : ComponentActivity() {
     }
 
     private fun open(conversationId: String?, picked: Boolean) {
-        if (conversationId != null && picked) {
-            val conversation = ChatRepository.conversations.firstOrNull { it.id == conversationId }
-            ChatHeadStateManager.ensure(
-                conversationId = conversationId,
-                title = conversation?.peer?.fullname?.takeIf { it.isNotBlank() } ?: "Chat",
-                avatarUrl = conversation?.peer?.profilePicture?.takeIf { it.isNotBlank() }
-            )
-        }
+        if (conversationId != null && picked) ensureHead(conversationId)
         fromList = conversationId != null && picked
         openId = conversationId
         ChatHeadStateManager.setActive(conversationId)
+    }
+
+    /** The app in the panel opened a chat, or left one. */
+    private fun showInner(conversationId: String?) {
+        if (conversationId == innerChat) return
+        innerChat = conversationId
+        if (conversationId != null) ensureHead(conversationId)
+        ChatHeadStateManager.setActive(openId ?: conversationId)
+    }
+
+    private fun ensureHead(conversationId: String) {
+        val conversation = ChatRepository.conversations.firstOrNull { it.id == conversationId }
+        // A chat reached from search or People may not be in the list yet.
+        val peer = conversation?.peer ?: KnownPeople.of(conversationId)
+        ChatHeadStateManager.ensure(
+            conversationId = conversationId,
+            title = peer?.fullname?.takeIf { it.isNotBlank() } ?: "Chat",
+            avatarUrl = peer?.profilePicture?.takeIf { it.isNotBlank() }
+        )
     }
 
     /**
@@ -253,6 +281,10 @@ private fun FloatingChat(
     fromList: Boolean,
     flyFrom: Offset?,
     openings: Int,
+    innerChat: String?,
+    homeAsked: Int,
+    onChatShown: (String?) -> Unit,
+    onAskHome: () -> Unit,
     onOpen: (String?, Boolean) -> Unit,
     onClose: () -> Unit,
     onCall: (String, CallType) -> Unit,
@@ -279,7 +311,7 @@ private fun FloatingChat(
             scope.launch {
                 shown.animateTo(0f, tween(durationMillis = 260, easing = FastOutSlowInEasing))
                 // The bubble left behind is the head that just flew back.
-                openId?.let(ChatHeadStateManager::bringToFront)
+                (openId ?: innerChat)?.let(ChatHeadStateManager::bringToFront)
                 onClose()
             }
         }
@@ -323,11 +355,13 @@ private fun FloatingChat(
                 )
                 .padding(top = 8.dp)
         ) {
+            // The head shown as open: the panel's own chat, or one opened inside the app.
+            val activeId = openId ?: innerChat
             HeadBar(
                 heads = heads,
-                openId = openId,
+                openId = activeId,
                 onSelect = { id ->
-                    if (id == openId) close() else onOpen(id, false)
+                    if (id == activeId) close() else onOpen(id, false)
                 },
                 onRemove = { id ->
                     ChatHeadStateManager.remove(id)
@@ -335,9 +369,17 @@ private fun FloatingChat(
                     when {
                         next == null -> close()
                         id == openId -> onOpen(next.conversationId, false)
+                        id == innerChat -> onAskHome()
                     }
                 },
-                onList = { if (openId == null) close() else onOpen(null, false) },
+                onList = {
+                    when {
+                        openId != null -> onOpen(null, false)
+                        // In a chat inside the app: back to the app's list.
+                        innerChat != null -> onAskHome()
+                        else -> close()
+                    }
+                },
                 onActiveAt = { activeAt = it },
                 progress = { shown.value },
                 flyFrom = flyFrom,
@@ -363,9 +405,13 @@ private fun FloatingChat(
                     .clickable(interactionSource = noRipple, indication = null) {}
             ) {
                 if (openId == null) {
-                    ChatsScreen(
-                        onOpenChat = { onOpen(it, true) },
-                        onNewMessage = onOpenApp
+                    // The whole app, tabs and all, rather than the chat list alone.
+                    // Back inside it is its own; at its root the panel closes.
+                    IqApp(
+                        floating = true,
+                        onHandOff = onOpenApp,
+                        onChatShown = onChatShown,
+                        homeAsked = homeAsked
                     )
                 } else {
                     key(openId) {
@@ -421,50 +467,67 @@ private fun HeadBar(
         }
     }
     val fade = Modifier.graphicsLayer { alpha = progress().coerceIn(0f, 1f) }
-    Row(
+    // Every head and the list always fit in one line, with no scrolling: with
+    // many heads each one is a little smaller instead. A scrolling bar started at
+    // the far left, hid the newest heads and the list off the right edge, and
+    // moved the open head out from under its caret and the panel's corner.
+    BoxWithConstraints(
         Modifier
             .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 10.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.End),
-        verticalAlignment = Alignment.Top
+            .padding(horizontal = 10.dp)
     ) {
-        heads.asReversed().forEach { head ->
-            val active = head.conversationId == openId
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Box(headModifier(active)) {
-                    HeadChip(
-                        head = head,
-                        active = active,
-                        onClick = { onSelect(head.conversationId) },
-                        onLongClick = { onRemove(head.conversationId) }
-                    )
-                }
-                Box(fade) { Caret(active) }
-            }
-        }
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            // The list has no bubble to fly from: it only fades, but still says
-            // where it is for the panel to grow from.
-            Box(
-                Modifier
-                    .then(
-                        if (openId == null) {
-                            Modifier.onGloballyPositioned { onActiveAt(it.boundsInRoot().center) }
-                        } else {
-                            Modifier
+        val count = heads.size + 1
+        val slot = ((maxWidth - HEAD_GAP * (count - 1)) / count).coerceAtMost(HEAD_SLOT)
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(HEAD_GAP, Alignment.End),
+            verticalAlignment = Alignment.Top
+        ) {
+            heads.asReversed().forEach { head ->
+                key(head.conversationId) {
+                    val active = head.conversationId == openId
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Box(headModifier(active)) {
+                            HeadChip(
+                                head = head,
+                                active = active,
+                                slot = slot,
+                                onClick = { onSelect(head.conversationId) },
+                                onLongClick = { onRemove(head.conversationId) }
+                            )
                         }
-                    )
-                    .then(fade)
-                    .size(58.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                AppChip(active = openId == null, onClick = onList)
+                        Box(fade) { Caret(active) }
+                    }
+                }
             }
-            Box(fade) { Caret(openId == null) }
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                // The list has no bubble to fly from: it only fades, but still says
+                // where it is for the panel to grow from.
+                Box(
+                    Modifier
+                        .then(
+                            if (openId == null) {
+                                Modifier.onGloballyPositioned { onActiveAt(it.boundsInRoot().center) }
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .then(fade)
+                        .size(slot),
+                    contentAlignment = Alignment.Center
+                ) {
+                    AppChip(active = openId == null, size = slot * FACE_PART, onClick = onList)
+                }
+                Box(fade) { Caret(openId == null) }
+            }
         }
     }
 }
+
+/** The room each head has at most, the gap between them, and the face's share of it. */
+private val HEAD_SLOT = 58.dp
+private val HEAD_GAP = 2.dp
+private const val FACE_PART = 52f / 58f
 
 /**
  * The point under the head that is open, joining it to the panel below - so it
@@ -491,6 +554,7 @@ private fun Caret(shown: Boolean) {
 private fun HeadChip(
     head: ChatHead,
     active: Boolean,
+    slot: Dp,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
@@ -498,10 +562,10 @@ private fun HeadChip(
     val face by produceState<ImageBitmap?>(RemoteImage.peek(url), url) {
         if (value == null && url.isNotBlank()) value = runCatching { RemoteImage.load(url) }.getOrNull()
     }
-    Box(Modifier.size(58.dp), contentAlignment = Alignment.Center) {
+    Box(Modifier.size(slot), contentAlignment = Alignment.Center) {
         Box(
             Modifier
-                .size(52.dp)
+                .size(slot * FACE_PART)
                 .then(if (active) Modifier.border(2.5.dp, Crimson, CircleShape) else Modifier)
                 .padding(if (active) 4.dp else 0.dp)
                 .clip(CircleShape)
@@ -525,6 +589,20 @@ private fun HeadChip(
                     fontWeight = FontWeight.Bold
                 )
             }
+        }
+        // Online: the green dot on the lower right, ringed in white.
+        if (ChatHeadPresence.isOnline(head)) {
+            Box(
+                Modifier
+                    .align(Alignment.BottomEnd)
+                    .offset(x = (-3).dp, y = (-3).dp)
+                    .size(16.dp)
+                    .clip(CircleShape)
+                    .background(Color.White)
+                    .padding(2.5.dp)
+                    .clip(CircleShape)
+                    .background(OnlineGreen)
+            )
         }
         if (head.unread > 0) {
             Box(
@@ -554,10 +632,10 @@ private fun HeadChip(
 
 /** The app's own icon: opens the list of chats. */
 @Composable
-private fun AppChip(active: Boolean, onClick: () -> Unit) {
+private fun AppChip(active: Boolean, size: Dp, onClick: () -> Unit) {
     Box(
         Modifier
-            .size(52.dp)
+            .size(size)
             .then(if (active) Modifier.border(2.5.dp, Crimson, CircleShape) else Modifier)
             .padding(if (active) 4.dp else 0.dp)
             .clip(CircleShape)

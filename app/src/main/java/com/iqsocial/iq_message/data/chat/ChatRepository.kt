@@ -44,6 +44,12 @@ object ChatRepository {
     /** Null once the last page has been read. */
     private var nextCursor: String? = null
 
+    /**
+     * More than the first page is in [conversations]: somebody scrolled the list
+     * far enough for [loadMore] to add to it.
+     */
+    private var extended = false
+
     val canLoadMore: Boolean get() = nextCursor != null
 
     suspend fun showFolder(token: String?, next: ConversationsApi.Folder) {
@@ -51,11 +57,19 @@ object ChatRepository {
         folder = next
         conversations = emptyList()
         nextCursor = null
+        extended = false
         loaded = false
         load(token, force = true)
     }
 
-    suspend fun load(token: String?, force: Boolean = false) {
+    /**
+     * @param keepTail keep the pages after the first that are already here, under the
+     *   fresh first page. For the re-read a new message sets off: replacing the list
+     *   with its first page cut away everything somebody had scrolled down to, and
+     *   the list under their finger jumped. A re-read after pinning, muting or
+     *   archiving replaces the lot, since those can change any row.
+     */
+    suspend fun load(token: String?, force: Boolean = false, keepTail: Boolean = false) {
         if (token.isNullOrBlank()) {
             loaded = true
             return
@@ -70,7 +84,14 @@ object ChatRepository {
         try {
             when (val result = ConversationsApi.list(token, folder)) {
                 is ApiResult.Success -> {
-                    conversations = result.data.items
+                    val fresh = result.data.items
+                    val keep = keepTail && extended
+                    conversations = if (keep) {
+                        val ids = fresh.mapTo(HashSet()) { it.id }
+                        fresh + conversations.filterNot { it.id in ids }
+                    } else {
+                        fresh
+                    }
                     // Every list carries the peers with it, so this is where the names
                     // come from for free - whichever way a chat is opened later.
                     conversations.forEach { c -> c.peer?.let { KnownPeople.remember(c.id, it) } }
@@ -80,7 +101,12 @@ object ChatRepository {
                     if (folder == ConversationsApi.Folder.INBOX) {
                         store?.let { ChatList.store(it, result.data.items) }
                     }
-                    nextCursor = result.data.nextCursor
+                    // Kept with the tail it belongs to: the old cursor still points past
+                    // the last row on screen, and the next page is de-duplicated anyway.
+                    if (!keep) {
+                        nextCursor = result.data.nextCursor
+                        extended = false
+                    }
                     error = null
                 }
                 is ApiResult.Failure -> error = result.message
@@ -129,7 +155,7 @@ object ChatRepository {
                 held.forEach { c -> c.peer?.let { KnownPeople.remember(c.id, it) } }
             }
         }
-        load(token, force = true)
+        load(token, force = true, keepTail = true)
     }
 
     /** Appends the next page; a no-op once the server stops sending a cursor. */
@@ -147,6 +173,7 @@ object ChatRepository {
                     // or LazyColumn's keys collide.
                     val known = conversations.mapTo(HashSet()) { it.id }
                     conversations = conversations + result.data.items.filterNot { it.id in known }
+                    extended = true
                     result.data.items.forEach { c -> c.peer?.let { KnownPeople.remember(c.id, it) } }
                     nextCursor = result.data.nextCursor
                     error = null
@@ -282,6 +309,7 @@ object ChatRepository {
     fun clear() {
         conversations = emptyList()
         nextCursor = null
+        extended = false
         loading = false
         loaded = false
         error = null

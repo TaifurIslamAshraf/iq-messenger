@@ -54,15 +54,66 @@ object CallEngine {
     var reconnecting by mutableStateOf(false)
         private set
 
-    /** The worst connection in the room, which is what decides whether it is usable. */
+    /**
+     * Somebody's line is weak - this phone's or another's - which is what decides
+     * whether the call is usable.
+     *
+     * Worked out from every participant each time ([judgeConnections]), not from
+     * the last event alone: it used to be set from whichever participant reported
+     * last, so one person's "good" wiped another's "poor".
+     */
     var poorConnection by mutableStateOf(false)
         private set
+
+    /**
+     * Everyone else's connection is gone, as far as the server can tell.
+     *
+     * LiveKit says `LOST` for a participant whose packets have stopped arriving -
+     * seconds after their phone falls off the network, long before the server gives
+     * up on them and takes them out of the room. Until this, nothing was watched in
+     * that gap: the screen read "Connected" with the timer running over a call in
+     * which nobody could hear anybody, for as long as the server kept them in.
+     *
+     * Shown at once, and the call ended from here after [PEER_LOST_MS] if they have
+     * not come back - their own phone cannot end it, having no connection to say so
+     * over.
+     */
+    var peerLost by mutableStateOf(false)
+        private set
+
+    /** In a group, the people whose connection is gone, by uid, for their tiles. */
+    var lostPeers by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    /** The wait before a call whose other side has gone is ended from here. */
+    private var peerGone: Job? = null
 
     var micOn by mutableStateOf(false)
         private set
 
     var cameraOn by mutableStateOf(false)
         private set
+
+    /**
+     * Bumped a moment after the camera is first turned on, and the self-view is
+     * made again when it changes.
+     *
+     * The first time the camera goes on mid-call its track is made, published and
+     * its capture started, and a self-view attached during that came up empty -
+     * the other phones saw the picture, this one showed a black tile until the
+     * camera was turned off and on again, which attaches a fresh view to a
+     * capture already running. This does the same by itself.
+     */
+    var selfViewEpoch by mutableStateOf(0)
+        private set
+
+    /** Makes the self-view again once the camera has had a moment to settle. */
+    private fun reattachSelfView() {
+        scope.launch {
+            kotlinx.coroutines.delay(SELF_VIEW_SETTLE_MS)
+            selfViewEpoch++
+        }
+    }
 
     /**
      * Whether the call is on the loudspeaker.
@@ -175,6 +226,19 @@ object CallEngine {
     private var metAnyone = false
     private var emptyRoom: Job? = null
 
+    /**
+     * The room whose first join is still under way.
+     *
+     * A join that fails makes the SDK post `Disconnected` as well as throw, and that
+     * event used to end the call before the join's own failure path - the one that
+     * can try again - had run. While this is set, the failure is the join's to
+     * handle, not a dropped call.
+     */
+    private var joining: Room? = null
+
+    /** The one retry of a failed first join, waiting out its delay. [disconnect] cancels it. */
+    private var rejoin: Job? = null
+
     /** Who is talking right now, by LiveKit identity - which is the account uid. */
     var speaking by mutableStateOf<Set<String>>(emptySet())
         private set
@@ -191,8 +255,10 @@ object CallEngine {
         context: Context,
         connection: CallConnection,
         video: Boolean,
-        /** Three or more people: see [roomOptions] for what that changes. */
-        group: Boolean = false
+        /** Three or more people. */
+        group: Boolean = false,
+        /** Whether a failed first join may be tried once more - see [CONNECT_RETRY_MS]. */
+        retry: Boolean = true
     ) {
         if (room != null) return
         leaving = false
@@ -203,7 +269,7 @@ object CallEngine {
         // it is let go, lens and all, before a new one is made.
         val reuse = staged?.takeIf { stagedGroup == group && video }
         if (reuse != null) staged = null else releaseStaged()
-        val created = reuse ?: createRoom(context, group)
+        val created = reuse ?: createRoom(context)
         startedAsVideo = video
         room = created
 
@@ -214,14 +280,10 @@ object CallEngine {
         // the platform's echo canceller was configured for the wrong one, and the
         // ringback the caller hears played on a stream that was not yet the call's.
         // Both are decided when the audio session starts, not later.
-        CallAudio.begin(
-            context,
-            when {
-                CallAudio.headsetAttached(context) -> CallAudio.Route.BLUETOOTH
-                video -> CallAudio.Route.SPEAKER
-                else -> CallAudio.Route.EARPIECE
-            }
-        )
+        //
+        // On the retry it is still up from the first try - see [clear] - and stays
+        // where it is, loudspeaker included if that was pressed in the meantime.
+        CallAudio.begin(context, if (retry) CallAudio.defaultRoute(context, video) else CallAudio.route)
 
         // The microphone, opened now and published when there is a room to publish
         // to. Opening it costs the time the audio stack takes to come up - the
@@ -259,6 +321,7 @@ object CallEngine {
                     is RoomEvent.ParticipantDisconnected -> {
                         refresh(created)
                         watchForEmpty(created)
+                        judgeConnections(created)
                     }
 
                     is RoomEvent.ActiveSpeakersChanged ->
@@ -268,19 +331,33 @@ object CallEngine {
                     // room keeps its tracks and the call keeps its timer, and
                     // tearing down here is what made a call die every time a
                     // phone passed through a tunnel.
-                    is RoomEvent.Reconnecting -> reconnecting = true
+                    is RoomEvent.Reconnecting -> {
+                        reconnecting = true
+                        // Our own line, not theirs: what the server said about
+                        // them before ours went is not a verdict on them. An
+                        // empty room seen while ours is down is no verdict either.
+                        emptyRoom?.cancel()
+                        emptyRoom = null
+                        judgeConnections(created)
+                    }
 
                     is RoomEvent.Reconnected -> {
                         reconnecting = false
                         refresh(created)
+                        // Looked at again now that the room can be heard.
+                        watchForEmpty(created)
+                        judgeConnections(created)
                     }
 
                     // Said rather than acted on. A bad connection is the person's
                     // to do something about - move, or switch the camera off -
                     // and an app that decided for them would be dropping calls
                     // that were still usable.
+                    //
+                    // Except `LOST` for everybody else, which is not a bad line but
+                    // no line: see [peerLost].
                     is RoomEvent.ConnectionQualityChanged ->
-                        poorConnection = event.quality == ConnectionQuality.POOR
+                        judgeConnections(created, event.participant, event.quality)
 
                     // Ours or not. A hang-up only has to be tidied up; a
                     // collapse is a call that has just died, and the server and the
@@ -290,6 +367,9 @@ object CallEngine {
                     // collector, and read through a local so a disconnect arriving
                     // while it is being changed cannot lose it.
                     is RoomEvent.Disconnected -> {
+                        // A first join failing, which the join itself answers -
+                        // retry included - or a room that is no longer this call's.
+                        if (joining === created || room !== created) return@collect
                         val dropped = !leaving
                         val tell = onConnectionLost
                         clear()
@@ -300,26 +380,56 @@ object CallEngine {
             }
         }
 
+        val app = context.applicationContext
         scope.launch {
-            runCatching { created.connect(connection.url, connection.token) }
-                .onFailure { why ->
-                    android.util.Log.w("CallEngine", "Could not join the call", why)
-                    // Not this call's room any more - hung up while it was joining,
-                    // perhaps with another call up since - so there is nothing here
-                    // to take down.
-                    if (room !== created) return@launch
-                    val dropped = !leaving
-                    clear()
+            joining = created
+            val joined = runCatching { created.connect(connection.url, connection.token) }
+            if (joining === created) joining = null
+            joined.onFailure { why ->
+                android.util.Log.w("CallEngine", "Could not join the call", why)
+                // Not this call's room any more - hung up while it was joining,
+                // perhaps with another call up since - so there is nothing here
+                // to take down but the room itself.
+                if (room !== created) {
                     runCatching { created.release() }
-                    // The same as a room that collapses: the call is over, and the
-                    // server and the person both have to hear it. It used only to
-                    // tidy up here, which left the call screen reading "Connecting"
-                    // for good.
-                    if (dropped) onConnectionLost?.invoke()
                     return@launch
                 }
-            // Hung up in the moment it took to join.
-            if (room !== created) return@launch
+                val dropped = !leaving
+                // About to be tried again, so the audio session is kept across the
+                // wait: the ringback is still playing in it.
+                clear(keepAudio = dropped && retry)
+                runCatching { created.release() }
+                if (!dropped) return@launch
+                // Once more, from the start, after a moment. A first join on a
+                // weak line fails for reasons a second or two cures - a tower
+                // handover, a slow DNS answer - and failing it here ended a call
+                // the other person was already waiting on. A fresh room rather
+                // than this one: the SDK has disposed this one's tracks.
+                if (retry) {
+                    android.util.Log.i("CallEngine", "Joining again in ${CONNECT_RETRY_MS}ms")
+                    rejoin = scope.launch {
+                        delay(CONNECT_RETRY_MS)
+                        rejoin = null
+                        // Hung up in the wait: `disconnect` cancels this, and a call
+                        // put up since owns the engine now.
+                        if (leaving || room != null) return@launch
+                        connect(app, connection, video, group, retry = false)
+                    }
+                    return@launch
+                }
+                // The same as a room that collapses: the call is over, and the
+                // server and the person both have to hear it. It used only to tidy
+                // up here, which left the call screen reading "Connecting" for good.
+                onConnectionLost?.invoke()
+                return@launch
+            }
+            // Hung up in the moment it took to join. The join went through anyway,
+            // so it is left here rather than kept open with nobody to close it.
+            if (room !== created) {
+                runCatching { created.disconnect() }
+                runCatching { created.release() }
+                return@launch
+            }
             connected = true
             // Audio first. A call with no picture is a call; a call with no sound is
             // not, so the microphone is never left behind a camera that may fail.
@@ -372,12 +482,25 @@ object CallEngine {
      * deciding where the sound goes is one too many; [CallAudio] already takes the
      * focus and the mode and follows headsets, so it is the only one now.
      */
-    private fun createRoom(context: Context, group: Boolean): Room = LiveKit.create(
+    private fun createRoom(context: Context): Room = LiveKit.create(
         appContext = context.applicationContext,
-        options = roomOptions(group),
+        options = roomOptions(),
         overrides = io.livekit.android.LiveKitOverrides(
             audioOptions = io.livekit.android.AudioOptions(
-                audioHandler = io.livekit.android.audio.NoAudioHandler()
+                audioHandler = io.livekit.android.audio.NoAudioHandler(),
+                // WebRTC's own echo canceller (AEC3) and noise suppressor, not the
+                // phone's. The SDK turns the phone's on from Android 10, and WebRTC
+                // then switches its own off - so the call was only ever as good as
+                // the cheapest phone's built-in one. On budget phones on the
+                // loudspeaker that let the far end's voice back in (the caller
+                // heard themselves), and the built-in suppressor gated quiet
+                // speech down to a murmur. WebRTC's are the same on every phone.
+                // The microphone source, the call audio type and WebRTC's capture
+                // defaults - its gain control included - are left as they were.
+                javaAudioDeviceModuleCustomizer = { builder ->
+                    builder.setUseHardwareAcousticEchoCanceler(false)
+                    builder.setUseHardwareNoiseSuppressor(false)
+                }
             )
         )
     )
@@ -405,7 +528,7 @@ object CallEngine {
         if (room != null) return false
         if (staged != null) return warmCamera != null
         TunedCameraProvider.register()
-        val created = runCatching { createRoom(context, group) }.getOrNull() ?: return false
+        val created = runCatching { createRoom(context) }.getOrNull() ?: return false
         staged = created
         stagedGroup = group
         openCamera(created)
@@ -460,6 +583,7 @@ object CallEngine {
             if (done) {
                 cameraOn = want
                 refresh(r)
+                if (want) reattachSelfView()
             }
         }
     }
@@ -479,6 +603,7 @@ object CallEngine {
             if (enableCamera(r)) {
                 cameraOn = true
                 refresh(r)
+                reattachSelfView()
             }
         }
     }
@@ -780,6 +905,10 @@ object CallEngine {
 
     /** Leaves the room and lets go of everything it was holding. */
     fun disconnect() {
+        // A join waiting to be tried again is a call that has now ended.
+        rejoin?.cancel()
+        rejoin = null
+        joining = null
         // A call that ended while it was still ringing has no room, only the
         // camera opened for it.
         releaseStaged()
@@ -791,7 +920,12 @@ object CallEngine {
         clear()
     }
 
-    private fun clear() {
+    /**
+     * [keepAudio] only while a failed first join waits to be tried again: the call
+     * is still on, so its focus, mode and route are too. A hang-up in that wait
+     * comes through [disconnect], which clears again and gives them back.
+     */
+    private fun clear(keepAudio: Boolean = false) {
         // A microphone opened for a call that never connected belongs to nobody,
         // the same as the camera below - and a record session left running is a
         // phone that thinks it is still being listened to.
@@ -814,11 +948,15 @@ object CallEngine {
             }
         }
         // Back to whatever the phone was doing before the call took the stream.
-        CallAudio.end()
+        if (!keepAudio) CallAudio.end()
         events?.cancel()
         events = null
         emptyRoom?.cancel()
         emptyRoom = null
+        peerGone?.cancel()
+        peerGone = null
+        peerLost = false
+        lostPeers = emptySet()
         cameraReturn?.cancel()
         cameraReturn = null
         metAnyone = false
@@ -854,11 +992,19 @@ object CallEngine {
      * *suspected* for [EMPTY_ROOM_MS] and anybody arriving in that time calls it
      * off.
      *
-     * Only after somebody has been here: see [metAnyone].
+     * Only after somebody has been here: see [metAnyone]. And never while this
+     * phone is itself reconnecting: a room this phone cannot hear looks empty, and
+     * ending the call then turned every network switch here into a hang-up there.
+     * The room is looked at again once it is back.
      */
     private fun watchForEmpty(r: Room) {
         if (r.remoteParticipants.isNotEmpty()) {
             metAnyone = true
+            emptyRoom?.cancel()
+            emptyRoom = null
+            return
+        }
+        if (reconnecting) {
             emptyRoom?.cancel()
             emptyRoom = null
             return
@@ -868,9 +1014,61 @@ object CallEngine {
             delay(EMPTY_ROOM_MS)
             emptyRoom = null
             // Asked again rather than trusted: the room is the truth, and between
-            // the two readings somebody may have come back.
-            if (room !== r || r.remoteParticipants.isNotEmpty()) return@launch
+            // the two readings somebody may have come back - or this phone's own
+            // line may have gone.
+            if (room !== r || reconnecting || r.remoteParticipants.isNotEmpty()) return@launch
             onEveryoneLeft?.invoke()
+        }
+    }
+
+    /**
+     * Reads every participant's connection and decides what it means.
+     *
+     * [changed] and [quality] are the event that brought this on, used for that
+     * participant in case the SDK's own field has not caught up with its event.
+     *
+     * - A weak line anywhere, this phone's or another's, is [poorConnection].
+     * - Everybody else `LOST` is [peerLost], and starts the wait: still so after
+     *   [PEER_LOST_MS], the call is ended from here as though they had left. Anyone
+     *   coming back in that time calls it off. A room that empties during the wait
+     *   is them gone for good, and ends it too.
+     * - Not while this phone is itself reconnecting: then nobody's state can be
+     *   heard, and the silence is ours.
+     */
+    private fun judgeConnections(
+        r: Room,
+        changed: Participant? = null,
+        quality: ConnectionQuality? = null
+    ) {
+        if (room !== r) return
+        fun qualityOf(p: Participant): ConnectionQuality =
+            if (quality != null && p === changed) quality else p.connectionQuality
+
+        val others = r.remoteParticipants.values.toList()
+        val lost = if (reconnecting) emptyList() else others.filter { qualityOf(it) == ConnectionQuality.LOST }
+        lostPeers = lost.mapNotNull { it.identity?.value }.toSet()
+        poorConnection = qualityOf(r.localParticipant) == ConnectionQuality.POOR ||
+            others.any { qualityOf(it) == ConnectionQuality.POOR }
+        peerLost = others.isNotEmpty() && lost.size == others.size
+
+        if (peerLost) {
+            if (peerGone != null) return
+            android.util.Log.i("CallEngine", "Everyone else's connection is lost; waiting ${PEER_LOST_MS}ms")
+            peerGone = scope.launch {
+                delay(PEER_LOST_MS)
+                peerGone = null
+                // Asked again, as the empty room is: they may be back, or it may be
+                // this phone that went in the meantime.
+                if (room !== r || reconnecting) return@launch
+                val gone = r.remoteParticipants.values.all { it.connectionQuality == ConnectionQuality.LOST }
+                if (!gone) return@launch
+                android.util.Log.i("CallEngine", "Still lost after ${PEER_LOST_MS}ms; ending the call")
+                onEveryoneLeft?.invoke()
+            }
+        } else if (others.isNotEmpty() || reconnecting) {
+            // Somebody's line is back - or ours went, which is not their doing.
+            peerGone?.cancel()
+            peerGone = null
         }
     }
 
@@ -979,14 +1177,30 @@ object CallEngine {
     private suspend fun enableCamera(r: Room): Boolean {
         val me = r.localParticipant
         if (me.getTrackPublication(io.livekit.android.room.track.Track.Source.CAMERA) == null) {
-            runCatching {
+            var made: io.livekit.android.room.track.LocalVideoTrack? = null
+            val published = runCatching {
                 val track = me.createVideoTrack(videoProcessor = cameraFilter)
+                made = track
                 track.start()
                 track.startCapture()
                 frontCamera = true
                 me.publishVideoTrack(track)
             }.onFailure {
                 android.util.Log.w("CallEngine", "Could not publish the filtered camera", it)
+            }.getOrDefault(false)
+            // Would not go up - which the SDK says with `false`, not by throwing, and
+            // without stopping the track. Let go here, as in [connect]: nobody else
+            // knows about it, so it would hold the lens after the call was over, and
+            // keep the track made below from opening it.
+            val orphan = made?.takeIf {
+                !published &&
+                    me.getTrackPublication(io.livekit.android.room.track.Track.Source.CAMERA)?.track !== it
+            }
+            if (orphan != null) {
+                android.util.Log.w("CallEngine", "The filtered camera was not published; closing it")
+                runCatching { orphan.stopCapture() }
+                runCatching { orphan.stop() }
+                runCatching { orphan.dispose() }
             }
         }
         return runCatching { me.setCameraEnabled(true) }.getOrDefault(false)
@@ -1051,11 +1265,15 @@ object CallEngine {
     /**
      * How the picture is captured, encoded and sent.
      *
-     * - **One layer for a call between two.** Simulcast sends the same camera
-     *   three times over at three sizes, so a server can hand each viewer the one
-     *   that suits them. With one viewer there is nobody to choose for: it was
-     *   three encodes on the phone and two of them wasted. A group call - three
-     *   or more - keeps it, because there the viewers do differ.
+     * - **Two layers, every call**: the camera at full size, and one small
+     *   fallback ([LOW_LAYER], 320x180 at 15 fps, 150 kbps). With a single layer a
+     *   viewer on a weak line could only be sent the full picture or nothing, and
+     *   the server chose nothing - a frozen call. The small layer is what it sends
+     *   instead. Not the SDK's default three: the middle one was a third encode on
+     *   phones that encode in software, for a viewer the small one serves.
+     * - **Speech-rate audio** ([AudioPresets.SPEECH], 24 kbps) with DTX and RED.
+     *   The SDK's default is music-rate, 48 kbps, and with RED that was close to
+     *   100 kbps of voice - most of a weak line before any picture.
      * - **720p at 30 fps, at most 1.5 Mbps.** A ceiling, not a target: WebRTC's
      *   own bandwidth estimate still brings bitrate, then size and frame rate,
      *   down on a weak connection. Was 540p / 800 kbps; raised for a sharper
@@ -1064,36 +1282,47 @@ object CallEngine {
      *   calls: WebRTC scales a hardware H.264 encoder down hard - the Redmi's went
      *   to 160x284 - and rebuilds it at every new size, and each rebuild is a
      *   stop while the other side waits for a fresh keyframe.
-     * - **Dynacast for group calls only, adaptive stream off.** Adaptive stream
-     *   has the viewing phone tell the server how big the picture is and whether
-     *   it is on screen at all. On the OPPO it got that wrong: the picture
-     *   arrived at 160x284 and stopped for fifteen seconds at a time - a frozen
-     *   call - while the view was plainly on screen. With one viewer there are no
-     *   layers to choose between anyway, so dynacast only earns its keep in a
-     *   group call, where it stops layers nobody is watching.
+     * - **Dynacast on, adaptive stream off.** With two layers there is something
+     *   to choose between, so the sender stopping a layer nobody watches earns its
+     *   keep. Adaptive stream stays off: on the OPPO it reported the picture as
+     *   160x284 and stopped it for fifteen seconds at a time while the view was
+     *   plainly on screen. The small layer does not need it - the server drops a
+     *   viewer to it from its own estimate of their line.
      *
-     * Decided when the room is made. A direct call that has people added later
-     * keeps its single layer for the rest of the call.
+     * The capture defaults - echo cancellation, noise suppression, gain control -
+     * are the SDK's own and are left alone.
      */
-    private fun roomOptions(group: Boolean): io.livekit.android.RoomOptions {
+    private fun roomOptions(): io.livekit.android.RoomOptions {
         val encoding = io.livekit.android.room.track.VideoEncoding(
             /* maxBitrate = */ VIDEO_MAX_BITRATE,
             /* maxFps = */ VIDEO_FPS
         )
         return io.livekit.android.RoomOptions(
             adaptiveStream = false,
-            dynacast = group,
+            dynacast = true,
             videoTrackCaptureDefaults = io.livekit.android.room.track.LocalVideoTrackOptions(
                 captureParams = io.livekit.android.room.track.VideoCaptureParameter(
                     VIDEO_WIDTH, VIDEO_HEIGHT, VIDEO_FPS
                 )
             ),
+            audioTrackPublishDefaults = io.livekit.android.room.participant.AudioTrackPublishDefaults(
+                audioBitrate = io.livekit.android.room.participant.AudioPresets.SPEECH.maxBitrate,
+                dtx = true,
+                red = true
+            ),
             videoTrackPublishDefaults = io.livekit.android.room.participant.VideoTrackPublishDefaults(
                 videoEncoding = encoding,
-                simulcast = group,
-                videoCodec = io.livekit.android.room.track.VideoCodec.VP8.codecName
+                simulcast = true,
+                videoCodec = io.livekit.android.room.track.VideoCodec.VP8.codecName,
+                simulcastLayers = listOf(LOW_LAYER)
             )
         )
+    }
+
+    /** The one fallback layer under the full picture: 320x180, 15 fps, 150 kbps. */
+    private val LOW_LAYER = object : io.livekit.android.room.track.VideoPreset {
+        override val capture = io.livekit.android.room.track.VideoCaptureParameter(320, 180, 15)
+        override val encoding = io.livekit.android.room.track.VideoEncoding(150_000, 15)
     }
 
     /** Called once at start-up, so routing can be set without a context to hand. */
@@ -1110,7 +1339,13 @@ object CallEngine {
      * Long enough for a rejoin after a connection the server dropped, short enough
      * that nobody sits watching a call that has already ended.
      */
-    private const val EMPTY_ROOM_MS = 6_000L
+    private const val EMPTY_ROOM_MS = 15_000L
+
+    /** How long after a failed first join it is tried once more. */
+    private const val CONNECT_RETRY_MS = 1_800L
+
+    /** How long everybody else may be `LOST` before the call is ended from here. */
+    private const val PEER_LOST_MS = 15_000L
 
     /** The camera's picture: 720p (the long side is the width the camera reports). */
     private const val VIDEO_WIDTH = 1280
@@ -1125,6 +1360,9 @@ object CallEngine {
 
     /** How long one camera flip is given before the next is listened to. */
     private const val FLIP_SETTLE_MS = 800L
+
+    /** How long after the camera goes on the self-view is made again. */
+    private const val SELF_VIEW_SETTLE_MS = 700L
 
     private const val SHARE_TAG = "ScreenShare"
 }

@@ -9,6 +9,7 @@ import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.TotalCaptureResult;
 import android.os.Build;
 import android.os.Handler;
+import android.os.SystemClock;
 import android.util.Log;
 import android.util.Range;
 import android.util.Rational;
@@ -31,8 +32,13 @@ import java.util.WeakHashMap;
  * - **15-30 fps**, not a fixed 30: in good light it still runs at 30, in a dim room
  *   it slows to let in up to twice the light per frame.
  * - **Face priority**: exposure is measured on the face, not the background.
- * - **+0.4 EV**: a little brighter than the camera's own guess.
+ * - **0 to +0.3 EV**, by how dark the room is - nothing in good light. More than
+ *   that was gain, not light: the shutter is already as long as 15 fps allows, so
+ *   the camera met a bigger EV ask by turning up ISO, and the face came out grainy.
+ *   None at all under Low Light Boost, which brightens by itself.
  * - **Low Light Boost** on Android 15 and later, where the camera offers it.
+ * - **Anti-banding AUTO**, so mains lighting at 50 Hz or 60 Hz does not roll.
+ * - **Noise reduction** at HIGH_QUALITY, else FAST, where the camera offers them.
  *
  * Each of these is only asked for when the camera says it supports it. If the
  * camera fails the request anyway, the session falls back to a plain one and then
@@ -46,11 +52,18 @@ public class TunedCamera2Capturer extends Camera2Capturer {
 
     private static final String TAG = "TunedCamera";
 
-    /** Exposure lift in good light, in stops. */
-    private static final double EV_BOOST = 0.4;
+    /** Exposure lift at full darkness, in stops; none in good light. */
+    private static final double EV_DARK_MAX = 0.3;
 
-    /** Further lift at full darkness, in stops: up to +1.0 EV in all. */
-    private static final double EV_DARK_EXTRA = 0.6;
+    /** How far the darkness has to move before the camera is asked again. */
+    private static final float LOW_LIGHT_STEP = 0.25f;
+
+    /**
+     * The least time between two requests to one camera. Each new request makes
+     * the camera settle its exposure again, and a run of them is a picture that
+     * pumps brighter and darker.
+     */
+    private static final long REAPPLY_COOLDOWN_MS = 2_500L;
 
     /** How dark the room is, 0 (fine) to 1 (very dark) - see {@link #setLowLight}. */
     private static volatile float lowLight = 0f;
@@ -72,18 +85,25 @@ public class TunedCamera2Capturer extends Camera2Capturer {
         CameraCaptureSession.CaptureCallback watcher;
         /** 0 tuned, 1 plain, 2 WebRTC's: a session that stepped down stays down. */
         volatile int step = 0;
+        /** When this session was last sent a request. Camera thread only. */
+        long lastSent = 0L;
+        /** A request is waiting out the cooldown. Camera thread only. */
+        boolean waiting = false;
     }
 
     /**
      * How dark the room is, from the light sensor: 0 is fine, 1 is very dark.
      *
-     * The camera is asked for more exposure the darker it is, on top of the
-     * steady +0.4 EV. Re-sent only for a real change, since each new request makes
-     * the camera settle its exposure again.
+     * The camera is asked for more exposure the darker it is, up to
+     * {@link #EV_DARK_MAX}. Re-sent only for a real change - {@link #LOW_LIGHT_STEP}
+     * or more, or back to none - and never sooner than {@link #REAPPLY_COOLDOWN_MS}
+     * after the last, since each new request makes the camera settle its exposure
+     * again.
      */
     public static void setLowLight(float level) {
         float clamped = Math.max(0f, Math.min(1f, level));
-        if (Math.abs(clamped - lowLight) < 0.1f) return;
+        boolean backToNone = clamped == 0f && lowLight != 0f;
+        if (!backToNone && Math.abs(clamped - lowLight) < LOW_LIGHT_STEP) return;
         lowLight = clamped;
         TunedCamera2Capturer[] all;
         synchronized (live) {
@@ -96,14 +116,32 @@ public class TunedCamera2Capturer extends Camera2Capturer {
         final Tuned t = tuned;
         if (t == null || t.step != 0) return;
         t.handler.post(() -> {
-            if (tuned != t || t.step != 0) return;
-            try {
-                t.capture.setRepeatingRequest(
-                        build(t.device, t.surface, t.chars, t.webrtcRange, true), t.watcher, t.handler);
-            } catch (Throwable ignored) {
-                // The session closed in between: the next one is tuned afresh.
+            if (tuned != t || t.step != 0 || t.waiting) return;
+            long wait = t.lastSent + REAPPLY_COOLDOWN_MS - SystemClock.uptimeMillis();
+            if (wait <= 0) {
+                send(t);
+                return;
             }
+            // Too soon after the last: sent once the cooldown is over, with
+            // whatever the level is by then - changes in between fold into it.
+            t.waiting = true;
+            t.handler.postDelayed(() -> {
+                t.waiting = false;
+                send(t);
+            }, wait);
         });
+    }
+
+    /** On the camera thread: the tuned request, at today's level, if still wanted. */
+    private void send(Tuned t) {
+        if (tuned != t || t.step != 0) return;
+        try {
+            t.capture.setRepeatingRequest(
+                    build(t.device, t.surface, t.chars, t.webrtcRange, true), t.watcher, t.handler);
+            t.lastSent = SystemClock.uptimeMillis();
+        } catch (Throwable ignored) {
+            // The session closed in between: the next one is tuned afresh.
+        }
     }
 
     /** The slowest frame rate asked for in the dark. */
@@ -239,6 +277,7 @@ public class TunedCamera2Capturer extends Camera2Capturer {
         tuned = t;
         live.add(this);
         capture.setRepeatingRequest(full, t.watcher, handler);
+        t.lastSent = SystemClock.uptimeMillis();
         Log.i(TAG, "Camera tuned for faces in low light (dark=" + lowLight + ")");
     }
 
@@ -264,10 +303,9 @@ public class TunedCamera2Capturer extends Camera2Capturer {
         b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
                 adaptiveFps ? adaptiveRange(chars, webrtcRange) : webrtcRange);
         b.set(CaptureRequest.CONTROL_AE_LOCK, false);
+        boolean boost = extras && lowLightBoost(chars);
         b.set(CaptureRequest.CONTROL_AE_MODE,
-                extras && lowLightBoost(chars)
-                        ? AE_MODE_LOW_LIGHT_BOOST
-                        : CaptureRequest.CONTROL_AE_MODE_ON);
+                boost ? AE_MODE_LOW_LIGHT_BOOST : CaptureRequest.CONTROL_AE_MODE_ON);
 
         // Focus and stabilisation as WebRTC sets them, so nothing it chose is lost.
         int[] af = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
@@ -293,12 +331,31 @@ public class TunedCamera2Capturer extends Camera2Capturer {
                 b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_USE_SCENE_MODE);
                 b.set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_FACE_PRIORITY);
             }
-            // A little brighter than the camera's own guess, in whole steps it accepts.
+            // Mains lighting flickers at twice its frequency - 100 Hz on 50 Hz
+            // mains, 120 Hz on 60 Hz. AUTO lets the camera find which and keep
+            // its exposure in step, so the picture does not roll or shimmer.
+            int[] banding = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES);
+            if (has(banding, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)) {
+                b.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
+                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO);
+            }
+            // The camera's own noise reduction, the best it offers - before the
+            // picture is compressed, which is the cheapest place to remove grain.
+            int[] nr = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES);
+            if (has(nr, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)) {
+                b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
+            } else if (has(nr, CaptureRequest.NOISE_REDUCTION_MODE_FAST)) {
+                b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST);
+            }
+            // A little brighter in the dark, in whole steps the camera accepts -
+            // rounded down, so a camera with coarse steps never goes past the cap.
+            // None under Low Light Boost: that already brightens, and asking for
+            // more on top of it is the gain that turns into grain.
             Range<Integer> range = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
             Rational step = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
             if (range != null && step != null && step.doubleValue() > 0) {
-                double ev = EV_BOOST + lowLight * EV_DARK_EXTRA;
-                int steps = (int) Math.round(ev / step.doubleValue());
+                double ev = boost ? 0.0 : lowLight * EV_DARK_MAX;
+                int steps = Math.max(0, (int) Math.floor(ev / step.doubleValue()));
                 b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, range.clamp(steps));
             }
         }

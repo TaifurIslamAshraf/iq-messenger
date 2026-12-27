@@ -198,6 +198,13 @@ class IqMessagingService : FirebaseMessagingService() {
             }
         }
 
+        // A voice note: its first seconds fetched now, while the push still has the
+        // phone awake, so a tap later plays at once. Best effort - the bubble asks
+        // again when it is shown.
+        if (body.string("type") == "voice" && messageId.isNotBlank()) {
+            com.iqsocial.iq_message.data.media.VoicePlayer.prefetch(this, token, messageId)
+        }
+
         // The badge and the chat list both come from the server; this only says they
         // are out of date - said without emptying them, so a list on screen is not
         // blanked while the new one is on its way.
@@ -261,7 +268,10 @@ class IqMessagingService : FirebaseMessagingService() {
                 title = who,
                 avatarUrl = faceUrl,
                 text = text.takeIf { it.isNotBlank() }
-                    ?: labelFor(body.string("type"), preview)
+                    ?: labelFor(body.string("type"), preview),
+                peerUid = sender?.string("uid")?.takeIf { it.isNotBlank() }
+                    ?: body.string("sender_uid").takeIf { it.isNotBlank() }
+                    ?: peer?.uid
             )
 
             if (!headInstead && !headShown) MessageNotifications.show(

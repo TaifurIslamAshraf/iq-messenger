@@ -70,9 +70,15 @@ object CameraLook {
         private set
 
     fun setAutoLift(value: Float) {
-        autoLift = value.coerceIn(0f, 1f)
+        autoLift = value.coerceIn(0f, MAX_AUTO_LIFT)
         brightnessNow = maxOf(brightness, autoLift)
     }
+
+    /**
+     * The most the room's light may lift the picture. Lifting a dark picture
+     * further only lifts its grain: past this, the ring light is the answer.
+     */
+    const val MAX_AUTO_LIFT = 0.24f
 
     /** True when there is nothing to do, which is the fast path through the filter. */
     val off: Boolean get() = brightnessNow <= 0.01f && smoothNow <= 0.01f

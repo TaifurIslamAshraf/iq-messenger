@@ -13,7 +13,13 @@ data class ChatHead(
     val unread: Int = 0,
     val lastText: String? = null,
     /** When it last had news, so the newest can sit at the front. */
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    /**
+     * The person who wrote, for the online dot - carried with the head because the
+     * chat list it could be looked up in is not loaded when a push brings a head
+     * up with the app closed.
+     */
+    val peerUid: String? = null
 )
 
 /**
@@ -64,7 +70,8 @@ object ChatHeadStateManager {
         conversationId: String,
         title: String,
         avatarUrl: String? = null,
-        text: String? = null
+        text: String? = null,
+        peerUid: String? = null
     ) {
         val reading = _active.value == conversationId
         _heads.update { now ->
@@ -74,7 +81,8 @@ object ChatHeadStateManager {
                 title = title.ifBlank { old?.title.orEmpty() },
                 avatarUrl = avatarUrl ?: old?.avatarUrl,
                 unread = if (reading) 0 else (old?.unread ?: 0) + 1,
-                lastText = text ?: old?.lastText
+                lastText = text ?: old?.lastText,
+                peerUid = peerUid?.takeIf { it.isNotBlank() } ?: old?.peerUid
             )
             (listOf(head) + now.filter { it.conversationId != conversationId })
                 .take(MAX_HEADS)

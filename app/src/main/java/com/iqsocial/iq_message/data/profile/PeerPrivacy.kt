@@ -19,10 +19,9 @@ import com.iqsocial.iq_message.data.remote.SettingsApi
  * **Unknown counts as blocked.** The window is locked from the moment a chat opens
  * until the server says it need not be - the other way round, the thread is drawn
  * and screenshotable for as long as the request takes, which is the whole of the
- * window somebody waiting for it would use. A failed request is different from a
- * slow one: with no answer coming, the lock is lifted. An offline phone would
- * otherwise be a phone that can never screenshot anything, and somebody determined
- * enough to pull the network to beat this can hold up a second camera anyway.
+ * window somebody waiting for it would use. **Only an explicit yes from the server
+ * opens it**: a failed request, a 404, a missing field, no token or nobody to ask
+ * all keep it locked.
  *
  * **Asked afresh every time a screen opens, and never read from a cache.** It is
  * somebody else's setting and they can change it at any moment - turning it off is
@@ -50,12 +49,14 @@ object PeerPrivacy {
      * Read from Compose: the map is a snapshot state, so a screen that asks this
      * draws again by itself when the answer lands.
      *
-     * No uid at all - a conversation whose peer has not loaded yet, a group - is
-     * allowed. There is nobody to have asked otherwise.
+     * True only once the server has said yes for [uid]. No uid at all - a
+     * conversation whose peer has not loaded yet, a group - is a no.
      */
     fun allows(uid: String?): Boolean {
-        if (uid.isNullOrBlank()) return true
-        return answers[uid] ?: false
+        // Only the server's own yes opens the window. Nobody to ask - a group, a
+        // chat whose person is not known yet - is not a yes.
+        if (uid.isNullOrBlank()) return false
+        return answers[uid] == true
     }
 
     /**
@@ -72,9 +73,8 @@ object PeerPrivacy {
         }
         Log.i(TAG, "asking whether $who allows screenshots")
         if (token.isNullOrBlank()) {
-            // No token, no question - and no reason to hold a chat locked for an
-            // answer that is never going to be asked for.
-            answers[who] = true
+            // No token, no question - and no question is no yes.
+            answers[who] = false
             return
         }
         if (!inFlight.add(who)) return
@@ -96,13 +96,11 @@ object PeerPrivacy {
                 }
 
                 is ApiResult.Failure -> {
-                    // 404 is one of these, and the spec is explicit about what it
-                    // means: banned, unknown, or someone who blocked you - the same
-                    // answer people search gives. None of those is "they asked not
-                    // to be screenshotted", so none of them should leave the window
-                    // locked.
-                    Log.w(TAG, "No screenshot setting for $who: ${result.message}")
-                    if (!answers.containsKey(who)) answers[who] = true
+                    // Any failure - a 404, no network, a timeout, a server error - is
+                    // not the server saying yes, so the window stays locked. The
+                    // next time the screen opens it asks again.
+                    Log.w(TAG, "No screenshot setting for $who: ${result.code} ${result.message}")
+                    answers[who] = false
                 }
             }
         } finally {

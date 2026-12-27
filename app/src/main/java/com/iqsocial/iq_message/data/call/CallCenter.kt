@@ -114,12 +114,20 @@ object CallCenter {
         // Before the request, not after it. Everything from here until the other
         // phone rings used to be silence, and silence after pressing call is what
         // makes people press it again.
+        //
+        // The call's audio session first, so the tone plays as part of a call -
+        // in communication mode, with focus taken - rather than starting as an
+        // ordinary sound and having the mode change underneath it. The room picks
+        // the same session up when it joins.
+        CallAudio.begin(context, CallAudio.defaultRoute(context, video = type == CallType.VIDEO))
         Ringback.connecting(context)
         scope.launch {
             when (val r = CallsApi.start(token, peerId, type)) {
                 is ApiResult.Success -> adopt(context, r.data, type)
                 is ApiResult.Failure -> {
                     Ringback.stop()
+                    // No call, so the session taken for its tone goes back.
+                    CallAudio.end()
                     error = if (r.code == 403) askInstead(context, token, peerId) ?: r.message else r.message
                     busy = false
                 }

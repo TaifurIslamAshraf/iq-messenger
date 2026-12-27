@@ -19,7 +19,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.annotation.RequiresApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.Alignment
+import com.iqsocial.iq_message.data.update.AppUpdates
+import com.iqsocial.iq_message.ui.components.UpdateReadyBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
@@ -63,6 +68,12 @@ class MainActivity : ComponentActivity() {
     /** Whether the tap that brought us here was on a chat request's notification. */
     private val openRequests = mutableStateOf(false)
 
+    /** Play's update prompt: registered up front, as a result launcher has to be. */
+    private val updatePrompt =
+        registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) {
+            AppUpdates.answered(it.resultCode)
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Analytics and Crashlytics, told who is signed in before anything else runs.
@@ -82,14 +93,18 @@ class MainActivity : ComponentActivity() {
         )
         setContent {
             IQMessageTheme {
-                IqApp(
-                    openConversation = opened.value,
-                    onConversationOpened = { opened.value = null },
-                    openCall = openCall.value,
-                    onCallOpened = { openCall.value = false },
-                    openRequests = openRequests.value,
-                    onRequestsOpened = { openRequests.value = false }
-                )
+                Box(Modifier.fillMaxSize()) {
+                    IqApp(
+                        openConversation = opened.value,
+                        onConversationOpened = { opened.value = null },
+                        openCall = openCall.value,
+                        onCallOpened = { openCall.value = false },
+                        openRequests = openRequests.value,
+                        onRequestsOpened = { openRequests.value = false }
+                    )
+                    // A Play update that has finished downloading: restart into it.
+                    UpdateReadyBar(Modifier.align(Alignment.BottomCenter))
+                }
             }
         }
     }
@@ -120,6 +135,8 @@ class MainActivity : ComponentActivity() {
      */
     override fun onStart() {
         super.onStart()
+        // A newer version on Play: offered, or its restart offered once downloaded.
+        AppUpdates.check(this, updatePrompt)
         // The gallery watch runs on every version, including the ones that have
         // the platform callback: a maker with its own screenshot implementation
         // can take one without the platform telling anybody, and then this is the

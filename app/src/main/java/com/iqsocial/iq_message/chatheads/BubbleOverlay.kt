@@ -12,6 +12,7 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.Shader
 import android.graphics.drawable.Drawable
 import android.text.TextUtils
@@ -101,7 +102,10 @@ internal class BubbleOverlay(
         WindowManager.LayoutParams.WRAP_CONTENT,
         overlayType(),
         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            // A message's own words, over any app: kept out of screenshots and
+            // recordings, since it shows whoever sent it without asking them.
+            WindowManager.LayoutParams.FLAG_SECURE,
         PixelFormat.TRANSLUCENT
     ).apply { gravity = Gravity.TOP or Gravity.START }
     private var previewAdded = false
@@ -109,6 +113,14 @@ internal class BubbleOverlay(
 
     init {
         bubble.setOnTouchListener(Dragger())
+        // The head sits against the screen's edge, which is exactly where gesture
+        // navigation listens for "back". A drag that started there was taken by the
+        // system part-way - the head got a cancel and snapped back to the edge it
+        // came from - most of all with a call's picture-in-picture up. Claimed as
+        // the head's own, the system leaves the drag alone.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            bubble.systemGestureExclusionRects = listOf(Rect(0, 0, bubbleSize, bubbleSize))
+        }
         preview.setOnClickListener {
             hidePreview()
             onTap(bubbleParams.x + bubbleSize / 2, bubbleParams.y + bubbleSize / 2)
@@ -171,8 +183,8 @@ internal class BubbleOverlay(
     }
 
     /** What the bubble shows: the newest head, the unread total and the stack size. */
-    fun show(head: ChatHead, face: Bitmap?, unreadTotal: Int, stacked: Int) {
-        bubble.bind(head.title, face, unreadTotal, stacked)
+    fun show(head: ChatHead, face: Bitmap?, unreadTotal: Int, stacked: Int, online: Boolean) {
+        bubble.bind(head.title, face, unreadTotal, stacked, online)
         if (bubbleAdded) {
             if (bubble.visibility != View.VISIBLE) {
                 if (lastX == null) placeAtStart()
@@ -327,6 +339,8 @@ internal class BubbleOverlay(
                 }
 
                 MotionEvent.ACTION_CANCEL -> {
+                    // Somebody else took the touch: worth knowing if it ever happens again.
+                    if (dragging) Log.d(TAG, "Drag cancelled by the system at ${bubbleParams.x},${bubbleParams.y}")
                     bubble.pressed(false)
                     hideTarget()
                     if (dragging) snapToEdge()
@@ -393,6 +407,7 @@ internal class BubbleOverlay(
             isFakeBoldText = true
         }
         private val badge = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accent }
+        private val onlineDot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ONLINE_GREEN }
         private val badgeEdge = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
         private val counter = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
@@ -405,6 +420,7 @@ internal class BubbleOverlay(
         private var bitmap: Bitmap? = null
         private var unread = 0
         private var stacked = 1
+        private var online = false
         private var down = false
 
         init {
@@ -413,10 +429,11 @@ internal class BubbleOverlay(
             contentDescription = "Chat head"
         }
 
-        fun bind(name: String, bitmap: Bitmap?, unread: Int, stacked: Int) {
+        fun bind(name: String, bitmap: Bitmap?, unread: Int, stacked: Int, online: Boolean) {
             this.name = name
             this.unread = unread
             this.stacked = stacked
+            this.online = online
             if (this.bitmap !== bitmap) {
                 this.bitmap = bitmap
                 face.shader = bitmap?.let { BitmapShader(it, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP) }
@@ -457,6 +474,15 @@ internal class BubbleOverlay(
                 val initial = name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
                 val baseline = cy - (letters.descent() + letters.ascent()) / 2f
                 canvas.drawText(initial, cx, baseline, letters)
+            }
+
+            // Online: a green dot on the face's lower right, ringed in white, as in
+            // the chat list.
+            if (online) {
+                val dot = context.dp(8).toFloat()
+                val at = radius * 0.7071f
+                canvas.drawCircle(cx + at, cy + at, dot + context.dp(2), badgeEdge)
+                canvas.drawCircle(cx + at, cy + at, dot, onlineDot)
             }
 
             if (unread > 0) {
@@ -577,6 +603,7 @@ internal class BubbleOverlay(
         private const val TARGET_LIFT_DP = 56
         private const val MAGNET_DP = 90
         private const val START_Y_DP = 160
+        private const val ONLINE_GREEN = 0xFF17C24A.toInt()
         private const val SNAP_MS = 250L
         private const val PREVIEW_MS = 4_000L
         private const val PREVIEW_MAX_DP = 240

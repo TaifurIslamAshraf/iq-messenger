@@ -28,6 +28,7 @@ room = "2.8.5"
 work = "2.12.0"
 zxing = "3.5.3"
 camera = "1.4.2"
+playAppUpdate = "2.1.0"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -96,6 +97,8 @@ play-services-ads = { group = "com.google.android.gms", name = "play-services-ad
 admob-mediation-pangle = { group = "com.google.ads.mediation", name = "pangle", version.ref = "admobPangle" }
 admob-mediation-mintegral = { group = "com.google.ads.mediation", name = "mintegral", version.ref = "admobMintegral" }
 admob-mediation-meta = { group = "com.google.ads.mediation", name = "facebook", version.ref = "admobMeta" }
+# Updates from inside the app: Play's own prompt and download, then a restart.
+play-app-update-ktx = { group = "com.google.android.play", name = "app-update-ktx", version.ref = "playAppUpdate" }
 
 [plugins]
 ksp = { id = "com.google.devtools.ksp", version.ref = "ksp" }

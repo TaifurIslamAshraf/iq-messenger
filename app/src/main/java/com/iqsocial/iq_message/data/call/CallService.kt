@@ -110,6 +110,12 @@ class CallService : Service() {
         val name: String,
         val photo: String,
         val video: Boolean,
+        /**
+         * The camera is on, whatever kind of call this began as: a voice call
+         * switched to video needs the service's camera type as much as a video
+         * call does. Apart from [video], which is what the notification says.
+         */
+        val camera: Boolean,
         val muted: Boolean,
         val calling: Boolean,
         val answeredAt: Long
@@ -128,6 +134,7 @@ class CallService : Service() {
             photo = call?.peer?.profilePicture?.takeIf { it.isNotBlank() }
                 ?: posted?.photo.orEmpty(),
             video = call?.type == CallType.VIDEO,
+            camera = CallEngine.cameraOn,
             muted = !CallEngine.micOn,
             // An outgoing call that is still ringing is not a call yet, and saying
             // "ongoing" over a phone nobody has picked up is the notification
@@ -179,7 +186,7 @@ class CallService : Service() {
         // and when the call ended "Ongoing voice call" stayed in the shade with
         // nobody left to hang up. It also carries the flags the system puts on a
         // service's own notice, without which a live call can be swiped out of view.
-        if (startForegroundCompat(build(now), now.video, loud = first) || first) return
+        if (startForegroundCompat(build(now), now.video || now.camera, loud = first) || first) return
 
         // Only when the system would not take it that way: a notification that can
         // be cleared still beats one that goes on claiming an unmuted microphone.
@@ -323,9 +330,28 @@ class CallService : Service() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 // Declared type has to match what is actually used, or Android 14 and
                 // above refuses the service outright.
-                val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
-                    if (video) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0
-                startForeground(ID, notification, type)
+                val mic = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                // The camera type only where it means something (Android 11 on) and
+                // only with the camera permission held - Android 14 refuses a camera
+                // service without it. A voice call switched to video comes through
+                // here too, so the camera keeps going once the app is left.
+                val camera = video &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+                    PackageManager.PERMISSION_GRANTED
+                if (camera) {
+                    try {
+                        startForeground(ID, notification, mic or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+                    } catch (refusedCamera: RuntimeException) {
+                        // SecurityException or IllegalStateException - the camera
+                        // type turned down, from the background perhaps. The call is
+                        // kept on as a microphone service rather than losing it.
+                        Log.w(TAG, "Camera service type refused; keeping the microphone type", refusedCamera)
+                        startForeground(ID, notification, mic)
+                    }
+                } else {
+                    startForeground(ID, notification, mic)
+                }
             } else {
                 startForeground(ID, notification)
             }

@@ -109,8 +109,12 @@ fun RewardsScreen(
     val token = remember { SessionStore(context).token }
     val scope = rememberCoroutineScope()
 
-    var today by remember { mutableStateOf<RewardsToday?>(null) }
-    var loading by remember { mutableStateOf(true) }
+    // Shown at once from what was last fetched - coming back from a chat rebuilds
+    // the home screen, and this tab used to start again from a spinner - then
+    // asked again quietly, since stars and slots move all day.
+    val cached = remember { RewardsCache.of(token) }
+    var today by remember { mutableStateOf(cached) }
+    var loading by remember { mutableStateOf(cached == null) }
     var failure by remember { mutableStateOf<String?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
     var picking by remember { mutableStateOf(false) }
@@ -121,15 +125,21 @@ fun RewardsScreen(
     var converting by remember { mutableStateOf(false) }
 
     LaunchedEffect(token, attempt) {
-        loading = true
         failure = null
         if (token.isNullOrBlank()) {
             loading = false
             return@LaunchedEffect
         }
+        // The first ask behind a kept answer is silent; a pull, or a reload after
+        // collecting, shows that it is working as before.
+        val quiet = attempt == 0 && today != null
+        if (!quiet) loading = true
         when (val r = RewardsApi.today(token)) {
-            is ApiResult.Success -> today = r.data
-            is ApiResult.Failure -> failure = r.message
+            is ApiResult.Success -> {
+                today = r.data
+                RewardsCache.keep(token, r.data)
+            }
+            is ApiResult.Failure -> if (!quiet) failure = r.message
         }
         loading = false
     }
@@ -1290,3 +1300,35 @@ private fun spanOf(millis: Long): String {
 
 private fun clockOf(millis: Long): String =
     SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(millis))
+
+/**
+ * The last rewards answer, for the account that asked. In memory only.
+ *
+ * Given back with its `server_now` moved on by however long it was kept: the
+ * timers on the screen count from that figure, and the old one would have them
+ * restart from where they stood when it was fetched.
+ */
+internal object RewardsCache {
+
+    private var token: String? = null
+    private var today: RewardsToday? = null
+    private var at = 0L
+
+    fun of(token: String?): RewardsToday? {
+        val kept = today ?: return null
+        if (token == null || token != this.token) return null
+        val age = android.os.SystemClock.elapsedRealtime() - at
+        return if (kept.serverNow > 0L) kept.copy(serverNow = kept.serverNow + age) else kept
+    }
+
+    fun keep(token: String, today: RewardsToday) {
+        this.token = token
+        this.today = today
+        at = android.os.SystemClock.elapsedRealtime()
+    }
+
+    fun clear() {
+        token = null
+        today = null
+    }
+}

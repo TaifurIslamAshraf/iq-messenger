@@ -123,17 +123,18 @@ object SettingsApi {
      * and nothing else of theirs. It exists because the setting is enforced on the
      * looker's phone - a screenshot is taken there - so the looker has to be told.
      *
-     * Everything that is not a plain yes answers 404 by design: an unknown id, a
-     * banned account, somebody who has blocked you. That is a failure here and
-     * [PeerPrivacy] decides what to do about it, which is not "lock the window" -
-     * a 404 is not a request for privacy, it is a person this phone cannot see.
+     * **Only an explicit `true` is a yes.** The field missing, null, a string, or
+     * the answer arriving in some other shape is a no - a screenshot is allowed
+     * only when the server plainly says so. A 404 (an unknown id, a banned
+     * account, somebody who has blocked you) is a failure, and [PeerPrivacy]
+     * keeps the window locked for that too.
      */
     suspend fun allowsScreenshot(token: String, uid: String): ApiResult<Boolean> =
         ApiClient.get(
             "/v1/settings/users/${Uri.encode(uid)}",
             token,
             MessengerConfig.BASE_URL
-        ).mapTo { it.optBoolean("allow_screenshot", true) }
+        ).mapTo { it.opt("allow_screenshot") == true }
 
     /**
      * Changes the preview, for every device on the account.

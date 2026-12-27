@@ -1,6 +1,7 @@
 package com.iqsocial.iq_message.ui.screens
 
 import com.iqsocial.iq_message.ui.theme.Paper
+import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -79,32 +80,56 @@ fun CallsScreen(
 
     val context = LocalContext.current
     val token = remember { SessionStore(context).token }
-    var calls by remember { mutableStateOf<List<CallRecord>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
+    // What this tab last showed, kept beyond the screen: opening a chat takes the
+    // whole home screen away, and coming back used to fetch the history again
+    // behind a spinner. Shown at once instead, and freshened quietly.
+    val cached = remember { CallsCache.of(token, missed = false) }
+    var calls by remember { mutableStateOf(cached?.calls ?: emptyList()) }
+    var loading by remember { mutableStateOf(cached == null) }
     var failure by remember { mutableStateOf<String?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
     var onlyMissed by remember { mutableStateOf(false) }
-    var cursor by remember { mutableStateOf<String?>(null) }
+    var cursor by remember { mutableStateOf(cached?.cursor) }
     var loadingMore by remember { mutableStateOf(false) }
 
     // `GET /v1/calls` has existed all along; this tab was still drawing the mockup's
     // empty list, with a comment saying no call API existed.
     LaunchedEffect(token, attempt, onlyMissed) {
-        loading = true
         failure = null
-        cursor = null
         if (token.isNullOrBlank()) {
             loading = false
             return@LaunchedEffect
+        }
+        // A pull to refresh always asks; otherwise what is kept is shown first.
+        val kept = if (attempt == 0) CallsCache.of(token, onlyMissed) else null
+        if (kept != null) {
+            calls = kept.calls
+            cursor = kept.cursor
+            loading = false
+            if (kept.fresh) return@LaunchedEffect
+        } else {
+            loading = true
+            cursor = null
         }
         val filter =
             if (onlyMissed) CallsApi.Filter.MISSED else CallsApi.Filter.ALL
         when (val r = CallsApi.history(token, filter)) {
             is ApiResult.Success -> {
-                calls = r.data.items.map { it.toRecord() }
-                cursor = r.data.nextCursor
+                val page = r.data.items.map { it.toRecord() }
+                if (kept != null && kept.calls.size > page.size) {
+                    // Pages were read further than this one: newest on top, the
+                    // rest kept, and the cursor still where those pages ended - so
+                    // the list does not shrink under someone who scrolled down it.
+                    val fresh = page.mapTo(HashSet()) { it.id }
+                    calls = page + kept.calls.filterNot { it.id in fresh }
+                } else {
+                    calls = page
+                    cursor = r.data.nextCursor
+                }
+                CallsCache.keep(token, onlyMissed, calls, cursor)
             }
-            is ApiResult.Failure -> failure = r.message
+            // Quiet when there is a list on screen already: it is still true enough.
+            is ApiResult.Failure -> if (kept == null) failure = r.message
         }
         loading = false
     }
@@ -128,6 +153,7 @@ fun CallsScreen(
                 val known = calls.mapTo(HashSet()) { it.id }
                 calls = calls + r.data.items.map { it.toRecord() }.filterNot { it.id in known }
                 cursor = r.data.nextCursor
+                CallsCache.keep(token, onlyMissed, calls, cursor)
             }
             is ApiResult.Failure -> failure = r.message
         }
@@ -385,4 +411,35 @@ private fun CallRow(record: CallRecord, onClick: () -> Unit) {
             )
         }
     }
+}
+
+/**
+ * The call history this tab last had, per filter, for the account that fetched it.
+ * In memory only: it is there so coming back to the tab draws at once, not to
+ * outlive the process.
+ */
+internal object CallsCache {
+
+    class Entry(
+        val token: String,
+        val calls: List<CallRecord>,
+        val cursor: String?,
+        private val at: Long
+    ) {
+        /** Recent enough to show without asking again. */
+        val fresh: Boolean get() = SystemClock.elapsedRealtime() - at < FRESH_MS
+    }
+
+    private val entries = HashMap<Boolean, Entry>()
+
+    fun of(token: String?, missed: Boolean): Entry? =
+        entries[missed]?.takeIf { token != null && it.token == token }
+
+    fun keep(token: String, missed: Boolean, calls: List<CallRecord>, cursor: String?) {
+        entries[missed] = Entry(token, calls, cursor, SystemClock.elapsedRealtime())
+    }
+
+    fun clear() = entries.clear()
+
+    private const val FRESH_MS = 30_000L
 }

@@ -106,7 +106,8 @@ fun AudioCallScreen(
         call,
         joined = CallEngine.connected,
         reconnecting = CallEngine.reconnecting,
-        poor = CallEngine.poorConnection
+        poor = CallEngine.poorConnection,
+        peerLost = CallEngine.peerLost
     )
 
     /**
@@ -414,6 +415,8 @@ fun AudioCallScreen(
                 }
             }
         }
+
+        LowCallVolumeHint(Modifier.align(Alignment.TopCenter))
     }
 
     if (adding) {

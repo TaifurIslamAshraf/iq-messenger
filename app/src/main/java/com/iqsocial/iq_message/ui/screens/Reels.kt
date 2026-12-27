@@ -12,6 +12,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -89,6 +90,10 @@ import com.iqsocial.iq_message.ui.theme.Ink
 import com.iqsocial.iq_message.ui.theme.IqTheme
 import com.iqsocial.iq_message.ui.theme.SystemBarIcons
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
+import androidx.compose.runtime.snapshotFlow
+import com.iqsocial.iq_message.data.chat.ChatRepository
 import kotlinx.coroutines.launch
 
 /* ========================================================================= */
@@ -112,7 +117,19 @@ fun ReelsStrip(onOpen: (Int) -> Unit) {
     val d = IqTheme.dimens
     val context = LocalContext.current
     val token = remember { SessionStore(context).token }
-    LaunchedEffect(token) { ReelsFeed.refresh(token) }
+    LaunchedEffect(token) {
+        // Last time's reels, straight from the disk: no request while the app is
+        // opening, when the chats are what is being waited for.
+        ReelsFeed.restore(context)
+        // The new ones once the app has settled - its chat list in, and a moment
+        // after - so they never compete with it for the network. Not for ever: a
+        // list that will not load is no reason for the reels never to.
+        withTimeoutOrNull(SETTLE_WAIT_MS) {
+            snapshotFlow { ChatRepository.loaded }.first { it }
+        }
+        delay(AFTER_SETTLE_MS)
+        ReelsFeed.refresh(token)
+    }
 
     val reels = ReelsFeed.reels
     if (ReelsFeed.loaded && reels.isEmpty()) return
@@ -296,6 +313,14 @@ fun ReelsScreen(
     val session = remember { ReelSession(context) }
     DisposableEffect(session) { onDispose { session.release() } }
 
+    // Opened onto reels kept from last time, or a feed gone stale: the current
+    // ones are asked for now, and put after what is here rather than in its place.
+    DisposableEffect(Unit) {
+        ReelsFeed.viewerOpened()
+        onDispose { ReelsFeed.viewerClosed() }
+    }
+    LaunchedEffect(token) { ReelsFeed.refresh(token) }
+
     // The ads between reels: which reel each one follows, and the reel the next one
     // will follow - counted from the one that was opened, so it is always five reels
     // watched and then an ad, wherever in the feed the watching began.
@@ -321,24 +346,45 @@ fun ReelsScreen(
 
     val pager = rememberPagerState(initialPage = opened) { pages.size }
     var paused by remember { mutableStateOf(false) }
-    val here = pages.getOrNull(pager.settledPage)
+    // The page that plays: the one a swipe is going to, from the moment the
+    // finger lets go, and otherwise the one at rest. It used to wait for the page
+    // to finish sliding in - a few hundred milliseconds of a still picture after
+    // every swipe, where other apps are already playing. While the finger is still
+    // down nothing changes, so a swipe let go of halfway and sprung back starts
+    // nothing.
+    //
+    // Only the start itself happens then, which is one word to a player already
+    // holding its first frame. Everything else a new page sets off - handing
+    // players to the reels around it, the preloading, more reels, an ad - waits
+    // for [settled]: done while the page was still sliding, it was work on the
+    // main thread in the middle of the animation, and the swipe stuttered.
+    val dragged by pager.interactionSource.collectIsDraggedAsState()
+    val goingTo = if (pager.isScrollInProgress && !dragged) pager.targetPage else pager.settledPage
+    val here = pages.getOrNull(goingTo)
+    val settled = pages.getOrNull(pager.settledPage)
     val onAd by rememberUpdatedState(here is FeedPage.Sponsored)
 
     // Every reel known to the preload manager, including each page as it arrives.
     LaunchedEffect(reels) { session.sync(reels) }
 
-    // The settled page is the one that plays. Not the current page: that changes
-    // the moment a swipe passes halfway, and starting a video for a page that is
-    // then let go of and springs back would start and stop it for nothing.
+    // The page being gone to is the one that plays - see [goingTo]. Not the
+    // current page: that changes the moment a swipe passes halfway, and starting a
+    // video for a page that is then let go of and springs back would start and stop
+    // it for nothing.
     LaunchedEffect(here?.key) {
         val page = here ?: return@LaunchedEffect
         paused = false
         when (page) {
-            is FeedPage.Video -> session.playAt(page.index, reels)
+            is FeedPage.Video -> session.startNow(page.index, reels)
             // The reel before an ad goes quiet under it.
             is FeedPage.Sponsored -> session.pause()
         }
+    }
 
+    // And once it is at rest, the players and the preloading around it.
+    LaunchedEffect(settled?.key) {
+        val page = settled as? FeedPage.Video ?: return@LaunchedEffect
+        session.playAt(page.index, reels)
     }
 
     // More reels while the end is near, and again until they come.
@@ -348,8 +394,8 @@ fun ReelsScreen(
     // and with nothing left to settle on there was no second ask: the feed stopped
     // at the reel the reader was on. Now it keeps asking, a few seconds apart,
     // until there are reels enough ahead or the server says it has no more.
-    LaunchedEffect(here?.index) {
-        val at = here?.index ?: return@LaunchedEffect
+    LaunchedEffect(settled?.index) {
+        val at = settled?.index ?: return@LaunchedEffect
         while (at >= ReelsFeed.reels.size - LOAD_WHEN_WITHIN && !ReelsFeed.ended) {
             ReelsFeed.loadMore(token)
             if (at >= ReelsFeed.reels.size - LOAD_WHEN_WITHIN) delay(LOAD_RETRY_MS)
@@ -358,18 +404,18 @@ fun ReelsScreen(
 
     // The next ad, asked for a few reels before it is due: late enough to be fresh
     // when it is seen, early enough to be there by then.
-    LaunchedEffect(here?.key) {
-        val at = here?.index ?: return@LaunchedEffect
+    LaunchedEffect(settled?.key) {
+        val at = settled?.index ?: return@LaunchedEffect
         if (at >= nextAdAfter - ASK_AHEAD) ads.load()
     }
 
     // And given its place once it arrives, while nothing is moving - a page put in
     // under a swipe would change what the finger was bringing up. One that comes
     // late goes after the reel being watched rather than nowhere.
-    LaunchedEffect(here?.key, ads.ready, pager.isScrollInProgress, reels.size) {
-        if (here !is FeedPage.Video || ads.ready == null) return@LaunchedEffect
+    LaunchedEffect(settled?.key, ads.ready, pager.isScrollInProgress, reels.size) {
+        if (settled !is FeedPage.Video || ads.ready == null) return@LaunchedEffect
         if (pager.isScrollInProgress) return@LaunchedEffect
-        val after = maxOf(nextAdAfter, here.index)
+        val after = maxOf(nextAdAfter, settled.index)
         val reel = reels.getOrNull(after) ?: return@LaunchedEffect
         ads.take()?.let {
             placed[reel.id] = it
@@ -793,6 +839,12 @@ private val RIGHT_SHADE = androidx.compose.ui.unit.Dp(120f)
 private val Reel.shape: Float
     get() = if (width > 0 && height > 0) width.toFloat() / height else ratio
 private const val CARDS_WHILE_LOADING = 5
+
+/** How long the strip waits for the chat list before asking for new reels anyway. */
+private const val SETTLE_WAIT_MS = 10_000L
+
+/** And how long after the chat list is in. */
+private const val AFTER_SETTLE_MS = 2_000L
 
 /** How close to the end of the strip the next page is asked for. */
 private const val MORE_WHEN_WITHIN = 2

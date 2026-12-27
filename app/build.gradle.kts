@@ -234,6 +234,7 @@ dependencies {
     implementation(libs.firebase.analytics)
     implementation(libs.firebase.crashlytics)
     implementation(libs.play.services.ads)
+    implementation(libs.play.app.update.ktx)
     // AdMob mediation (bidding): which network fills an ad is decided in the AdMob
     // console, not here. The adapters start with MobileAds.initialize, so no code
     // calls them. Their network ids also live in the console, not in this build.

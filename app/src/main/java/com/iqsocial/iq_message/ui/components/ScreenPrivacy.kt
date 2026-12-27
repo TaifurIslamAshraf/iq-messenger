@@ -128,12 +128,21 @@ private const val FINGERS = 3
 
 private object ScreenPrivacy {
 
-    /** How many screens currently want the window locked. */
-    private var holds = 0
+    /**
+     * How many screens want each window locked, by activity.
+     *
+     * Counted per activity, not once for the app. With one count, a chat open in
+     * the app and a second chat opened from a chat head (another activity, another
+     * window) shared it: the second hold only took the count to two, so the second
+     * window was never locked at all, and could be screenshotted while it showed
+     * somebody who had asked not to be.
+     */
+    private val holds = java.util.WeakHashMap<Activity, Int>()
 
     fun hold(activity: Activity) {
-        holds++
-        if (holds == 1) {
+        val now = (holds[activity] ?: 0) + 1
+        holds[activity] = now
+        if (now == 1) {
             runCatching {
                 activity.window.setFlags(
                     WindowManager.LayoutParams.FLAG_SECURE,
@@ -145,8 +154,9 @@ private object ScreenPrivacy {
     }
 
     fun release(activity: Activity) {
-        holds = (holds - 1).coerceAtLeast(0)
-        if (holds == 0) {
+        val now = ((holds[activity] ?: 0) - 1).coerceAtLeast(0)
+        if (now == 0) holds.remove(activity) else holds[activity] = now
+        if (now == 0) {
             runCatching { activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
             Log.i(TAG, "window unlocked")
         }

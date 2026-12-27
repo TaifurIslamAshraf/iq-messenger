@@ -2,6 +2,7 @@ package com.iqsocial.iq_message.ui.screens
 
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Switch
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.foundation.gestures.calculateZoom
@@ -150,7 +151,8 @@ fun VideoCallScreen(
         call,
         joined = CallEngine.connected,
         reconnecting = CallEngine.reconnecting,
-        poor = CallEngine.poorConnection
+        poor = CallEngine.poorConnection,
+        peerLost = CallEngine.peerLost
     )
     var seconds by remember { mutableIntStateOf(0) }
     LaunchedEffect(call?.answeredAt) {
@@ -218,7 +220,7 @@ fun VideoCallScreen(
         val lightOffered = cameraOn && (dark || ringOn)
         FullBrightness(active = ringOn)
         // The picture brightened by however dark the room is, with the camera on.
-        AutoLowLightLift(active = cameraOn)
+        AutoLowLightLift(active = cameraOn, ringOn = ringOn)
 
         // The light is for your own face, so turning it on puts your own camera
         // in the clear middle of it, where you can see what the light is doing.
@@ -261,11 +263,13 @@ fun VideoCallScreen(
                 )
             } else if (swapped) {
                 // Swapped: your own camera fills the screen, mirrored only on the front lens.
-                CallVideo(
-                    track = CallEngine.localVideo,
-                    modifier = Modifier.fillMaxSize(),
-                    mirror = CallEngine.frontCamera
-                )
+                key(CallEngine.selfViewEpoch) {
+                    CallVideo(
+                        track = CallEngine.localVideo,
+                        modifier = Modifier.fillMaxSize(),
+                        mirror = CallEngine.frontCamera
+                    )
+                }
             } else if (feeds.size > 1) {
                 // More than one other person, so there is no "their camera" to fill
                 // the screen with. Only one was ever drawn before - whichever the
@@ -438,7 +442,10 @@ fun VideoCallScreen(
                         // is still ringing is the screen answering a question it has
                         // not been asked and not answering the one it has.
                         Text(
-                            if (seconds > 0) formatDuration(seconds) else standing.label,
+                            // The timer gives way while the line is down: it
+                            // would be counting a call nobody can hear.
+                            if (seconds > 0 && standing.connected) formatDuration(seconds)
+                            else standing.label,
                             style = MaterialTheme.typography.titleMedium,
                             color = Color.White.copy(alpha = 0.9f),
                             fontWeight = FontWeight.Normal,
@@ -532,6 +539,8 @@ fun VideoCallScreen(
                 modifier = Modifier.onSizeChanged { lightTall = it.height }
             )
         }
+
+        LowCallVolumeHint(Modifier.align(Alignment.TopCenter))
 
         AnimatedVisibility(
             visible = chrome,
@@ -769,11 +778,14 @@ private fun BoxScope.SelfView(
         // Mirrored on the front camera, the one picture that behaves like a mirror:
         // you move left and the reflection moves left. The back camera is shown as
         // it is, or the world comes out reversed.
-        CallVideo(
-            track = CallEngine.localVideo,
-            modifier = Modifier.fillMaxSize(),
-            mirror = CallEngine.frontCamera
-        )
+        // Made again once the camera has settled - see CallEngine.selfViewEpoch.
+        key(CallEngine.selfViewEpoch) {
+            CallVideo(
+                track = CallEngine.localVideo,
+                modifier = Modifier.fillMaxSize(),
+                mirror = CallEngine.frontCamera
+            )
+        }
         // The flip button is a control, so it goes with the other controls.
         AnimatedVisibility(
             visible = chrome,

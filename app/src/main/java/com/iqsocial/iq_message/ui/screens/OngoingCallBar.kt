@@ -120,12 +120,12 @@ fun OngoingCallBar(call: ChatCall, onReturn: () -> Unit) {
         Text(
             // The duration once there is one; what it is doing until then, so a call
             // still connecting does not sit under a timer reading 0:00.
-            if (seconds > 0) formatDuration(seconds)
-            else standingOf(
+            standingOf(
                 call,
                 joined = CallEngine.connected,
-                reconnecting = CallEngine.reconnecting
-            ).label,
+                reconnecting = CallEngine.reconnecting,
+                peerLost = CallEngine.peerLost
+            ).let { if (seconds > 0 && it.connected) formatDuration(seconds) else it.label },
             style = MaterialTheme.typography.bodyMedium,
             color = Color.White.copy(alpha = 0.85f),
             maxLines = 1

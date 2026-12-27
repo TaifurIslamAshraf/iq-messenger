@@ -23,6 +23,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
@@ -79,6 +80,38 @@ class ChatHeadService : Service() {
                 }.collect { (heads, hidden) ->
                     runCatching { render(heads, hidden) }
                         .onFailure { Log.w(TAG, "Could not draw the bubble", it) }
+                }
+            }
+            // Who is online, asked of the server as the heads' people change, and
+            // again now and then while they float.
+            scope.launch {
+                var asked = emptySet<String>()
+                var askedAt = 0L
+                ChatHeadStateManager.heads.collect { heads ->
+                    val ids = heads.map { it.conversationId }.toSet()
+                    val now = System.currentTimeMillis()
+                    if (ids != asked || now - askedAt > PRESENCE_ASK_MS) {
+                        asked = ids
+                        askedAt = now
+                        ChatHeadPresence.refresh(this@ChatHeadService, heads)
+                    }
+                }
+            }
+            // And the dot kept true: the socket changes presence in the background,
+            // and the bubble is a plain view with nothing to tell it, so it looks.
+            scope.launch {
+                while (true) {
+                    delay(PRESENCE_LOOK_MS)
+                    val top = ChatHeadStateManager.heads.value.firstOrNull() ?: continue
+                    if (ChatHeadPresence.isOnline(top) != shownOnline) {
+                        runCatching { render(ChatHeadStateManager.heads.value, hidden = hiddenNow()) }
+                    }
+                }
+            }
+            scope.launch {
+                while (true) {
+                    delay(PRESENCE_ASK_MS)
+                    ChatHeadPresence.refresh(this@ChatHeadService, ChatHeadStateManager.heads.value)
                 }
             }
             // A new message: what it said, beside the head.
@@ -141,15 +174,21 @@ class ChatHeadService : Service() {
             onDismiss = { ChatHeadStateManager.clear() }
         ).also { overlay = it }
         val url = top.avatarUrl.orEmpty()
+        val online = ChatHeadPresence.isOnline(top)
+        shownOnline = online
         bubble.show(
             head = top,
             face = faces[url] ?: fetchFace(url),
             unreadTotal = heads.sumOf { it.unread },
-            stacked = heads.size
+            stacked = heads.size,
+            online = online
         )
         // The message that brought the bubble up is shown as soon as it is up.
         maybePreview()
     }
+
+    /** Whether the bubble was last drawn with the online dot. */
+    private var shownOnline = false
 
     /** When the newest message was last shown beside the head, so it shows once. */
     private var previewedAt = 0L
@@ -250,6 +289,12 @@ class ChatHeadService : Service() {
         )
 
     companion object {
+        /** How often the server is asked again who is online. */
+        private const val PRESENCE_ASK_MS = 60_000L
+
+        /** How often the bubble looks whether its dot is still right. */
+        private const val PRESENCE_LOOK_MS = 2_000L
+
 
         private const val TAG = "ChatHeadService"
 
