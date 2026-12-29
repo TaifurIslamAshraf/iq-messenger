@@ -283,7 +283,7 @@ object MediaPreparer {
     ): Compressed? {
         val dir = uri.path?.let { java.io.File(it).parentFile }
             ?.takeIf { uri.scheme == "file" }
-            ?: java.io.File(context.cacheDir, "uploads")
+            ?: UploadQueue.pendingDir(context)
         val base = uri.lastPathSegment.orEmpty().substringBeforeLast('.').ifBlank { "video" }
         val target = java.io.File(dir, "$base.small.mp4")
 

@@ -2,6 +2,7 @@ package com.iqsocial.iq_message.data.chat
 
 import android.content.Context
 import android.util.Log
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
@@ -11,6 +12,8 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.iqsocial.iq_message.data.auth.SessionStore
 import com.iqsocial.iq_message.data.media.UploadQueue
+import kotlinx.coroutines.CancellationException
+import java.util.concurrent.TimeUnit
 
 /**
  * Emptying the queue when the app is not the one asking.
@@ -41,8 +44,26 @@ object OutboxWork {
      */
     private const val NAME = "outbox"
 
-    fun scheduleFor(context: Context) {
+    /** The wait before a worker that asked for another go gets it. Doubles each time. */
+    private const val BACKOFF_S = 15L
+
+    fun scheduleFor(context: Context) = schedule(context, ExistingWorkPolicy.KEEP)
+
+    /**
+     * The same job, for a file that has just been queued. Asked for once its row is
+     * written, never before: a worker that starts first finds nothing to do and ends.
+     *
+     * REPLACE, because [ExistingWorkPolicy.KEEP] drops the request when a worker is
+     * there already - including one on its last line, or one sitting out a long wait
+     * before its next try, neither of which would carry this file. Nothing is lost by
+     * replacing one that is busy: the uploads run in [UploadQueue]'s own scope, and the
+     * new worker waits for them just as the old one did.
+     */
+    fun scheduleUploads(context: Context) = schedule(context, ExistingWorkPolicy.REPLACE)
+
+    private fun schedule(context: Context, policy: ExistingWorkPolicy) {
         val request = OneTimeWorkRequestBuilder<OutboxWorker>()
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, BACKOFF_S, TimeUnit.SECONDS)
             .setConstraints(
                 Constraints.Builder()
                     .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -52,7 +73,7 @@ object OutboxWork {
 
         runCatching {
             WorkManager.getInstance(context.applicationContext)
-                .enqueueUniqueWork(NAME, ExistingWorkPolicy.KEEP, request)
+                .enqueueUniqueWork(NAME, policy, request)
         }.onFailure {
             // Not fatal: a running app still drains on its own. Said out loud
             // because what is lost is exactly the case nobody is watching - the
@@ -89,22 +110,26 @@ class OutboxWorker(
         // account that is no longer here, and the sign-out emptied it.
         if (token.isNullOrBlank()) return Result.success()
 
-        return runCatching {
+        return try {
             ChatMessages.recoverInterrupted(app)
             Outbox.drainNow(app)
-            UploadQueue.resumeNow(app, token)
             // Not done while a photo or a voice note is still going up - including
             // one started in the app a moment before it was closed. Returning now
             // would let the system freeze the process with it half sent.
-            UploadQueue.finishRunning()
+            UploadQueue.finish(app, token)
             // A finished upload has just become a message waiting to go.
             Outbox.drainNow(app)
-            if (UploadQueue.stillSending()) Result.retry() else Result.success()
-        }.getOrElse {
+            // Asked of the stored rows, not of what is running this second: one that
+            // stopped for the network is not running, and is not done either.
+            if (UploadQueue.unfinished(app)) Result.retry() else Result.success()
+        } catch (e: CancellationException) {
+            // Stopped by the system, which has already decided what happens next.
+            throw e
+        } catch (e: Exception) {
             // Asking to be run again rather than reporting failure. Anything that
             // got this far is a message somebody wrote, and the queue has already
             // decided for itself what is worth giving up on.
-            Log.w("OutboxWork", "The queue did not empty; asking for another go", it)
+            Log.w("OutboxWork", "The queue did not empty; asking for another go", e)
             Result.retry()
         }
     }

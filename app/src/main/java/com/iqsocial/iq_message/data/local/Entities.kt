@@ -139,7 +139,7 @@ data class OutboxRow(
  * payload, the declaration the server was going to be sent, and what the bubble needs
  * to keep drawing itself in the meantime.
  *
- * **[path] is a copy inside this app's cache, not where the file came from.** A photo
+ * **[path] is a copy inside this app's own files, not where the file came from.** A photo
  * picked from the gallery arrives as a `content://` grant that dies with the process,
  * and the picker's grants cannot be made persistable, so a stored source URI would be
  * unreadable by the time anything tried to resume from it. Owning a copy is what makes
@@ -149,9 +149,9 @@ data class OutboxRow(
 data class UploadRow(
     @PrimaryKey val clientId: String,
     val conversationId: String,
-    /** The prepared bytes, in this app's cache. */
+    /** The prepared bytes, in this app's own files. */
     val path: String,
-    /** The thumbnail, in the cache too, or blank when there is none. */
+    /** The thumbnail, beside them, or blank when there is none. */
     val thumbPath: String,
     /**
      * The declaration the server is given, as JSON.
@@ -178,8 +178,32 @@ data class UploadRow(
     /** Voice only: the measured bars, as a JSON array. */
     val waveform: String,
     val replyToId: String,
-    val createdAt: Long
+    val createdAt: Long,
+    /** The server's id for the bytes, once they are in storage. Blank before that. */
+    val mediaId: String = "",
+    /** How far it has got, one of [UploadStage]: where the next try starts from. */
+    val stage: Int = UploadStage.HELD
 )
+
+/**
+ * How far an upload has got, in order.
+ *
+ * Kept with the row so that a try which fails late does not start again from the first
+ * byte: what is already on the server stays there.
+ */
+object UploadStage {
+    /** The bytes are on this phone and nowhere else. */
+    const val HELD = 0
+
+    /** The file, and its thumbnail if it has one, are in storage. */
+    const val SENT = 1
+
+    /** The server has confirmed them. There is no message yet. */
+    const val COMPLETED = 2
+
+    /** The message is in the outbox, which sends it. */
+    const val HANDED_OVER = 3
+}
 
 /** The kinds of thing the outbox carries. */
 object OutboxKind {

@@ -10,4 +10,7 @@
    <include domain="sharedpref" path="."/>
    <exclude domain="sharedpref" path="device.xml"/>
 -->
+    <!-- Files on their way to the server. Large, and past 25 MB Android gives up on
+         backing up the app at all. -->
+    <exclude domain="file" path="pending_uploads/" />
 </full-backup-content>

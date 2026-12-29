@@ -1881,7 +1881,12 @@ fun ChatScreen(
                                     onReactionClick = {
                                         reactionsFor = thread.firstOrNull { it.id == message.id }
                                     },
-                                    onOpenMedia = { viewing = message }
+                                    onOpenMedia = { viewing = message },
+                                    // An upload's bubble goes by its client id.
+                                    onRetryUpload = {
+                                        token?.let { UploadQueue.retry(context, it, message.id) }
+                                    },
+                                    onCancelUpload = { UploadQueue.discard(context, message.id) }
                                 )
                             }
                         }
@@ -3600,6 +3605,7 @@ private fun UploadQueue.Outgoing.toBubble(): Message = Message(
     // the bubble says which.
     uploadProgress = progress,
     uploadFailed = failed,
+    uploadError = error,
     status = if (failed) DeliveryStatus.FAILED else DeliveryStatus.SENDING,
     createdAt = startedAt,
     group = BubbleGroup.SINGLE
@@ -3863,7 +3869,10 @@ private fun MessageRow(
     callRequest: CallRequestState? = null,
     callRequestBusy: Boolean = false,
     onAllowCall: () -> Unit = {},
-    onDeclineCall: () -> Unit = {}
+    onDeclineCall: () -> Unit = {},
+    /** A photo, video or recording that did not go: sent again, or thrown away. */
+    onRetryUpload: () -> Unit = {},
+    onCancelUpload: () -> Unit = {}
 ) {
     val d = IqTheme.dimens
     // The swipe answers a message, and a call - or a request for one - is not one.
@@ -4115,6 +4124,7 @@ private fun MessageRow(
                                     ImageBubble(
                                         message = message,
                                         onOpen = onOpenMedia,
+                                        onRetry = onRetryUpload,
                                         onLongPress = { onLongPress(marks.bubbleInRoot()) }
                                     )
                             // Every bubble with a button of its own is handed the
@@ -4145,6 +4155,7 @@ private fun MessageRow(
                                 )
                             message.kind == MessageKind.VOICE -> VoiceBubble(
                                 message = message,
+                                onRetry = onRetryUpload,
                                 onLongPress = { onLongPress(marks.bubbleInRoot()) }
                             )
                             else -> TextBubble(
@@ -4181,11 +4192,51 @@ private fun MessageRow(
                     )
                 }
 
+                if (message.uploadFailed) {
+                    UploadFailed(message.uploadError, onRetryUpload, onCancelUpload)
+                }
+
                 // Only the newest of your own run is marked, as Messenger marks it:
                 // the state of the last message is the state of the conversation.
                 if (endsRun) {
                     message.status?.let { DeliveryMark(it, peer) }
                 }
+            }
+        }
+    }
+}
+
+/**
+ * Under a file that did not go: why, and the two things that can be done about it.
+ *
+ * Both in words. The bubble itself sends it again when tapped, but a tap nobody was
+ * told about is no way out, and throwing it away should never be a guess.
+ */
+@Composable
+private fun UploadFailed(why: String, onRetry: () -> Unit, onCancel: () -> Unit) {
+    val d = IqTheme.dimens
+    Column(horizontalAlignment = Alignment.End) {
+        Text(
+            why.ifBlank { "Not sent" },
+            style = MaterialTheme.typography.labelSmall,
+            color = InkFaint,
+            textAlign = TextAlign.End,
+            modifier = Modifier.padding(top = d.gapXs)
+        )
+        Row {
+            listOf(
+                Triple("Cancel", InkFaint, onCancel),
+                Triple("Retry", Crimson, onRetry)
+            ).forEach { (label, color, action) ->
+                Text(
+                    label,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = color,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(d.gapSm))
+                        .clickable(onClick = action)
+                        .padding(horizontal = d.gapMd, vertical = d.gapSm)
+                )
             }
         }
     }
@@ -4202,6 +4253,8 @@ private fun MessageRow(
 private fun ImageBubble(
     message: Message,
     onOpen: () -> Unit = {},
+    /** What a tap does instead while the upload is one that failed. */
+    onRetry: () -> Unit = {},
     /**
      * The row's own long press. The picture's tap handler sits above the row's and
      * takes the press first, so without this a held finger on a photo did nothing.
@@ -4237,11 +4290,11 @@ private fun ImageBubble(
                 // the upload the bubble is showing the local file behind a progress
                 // ring, and there is nothing on the server to open yet.
                 .then(
-                    if (message.uploadProgress < 0f) {
+                    if (message.uploadProgress < 0f || message.uploadFailed) {
                         Modifier.combinedClickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
-                            onClick = onOpen,
+                            onClick = if (message.uploadFailed) onRetry else onOpen,
                             onLongClick = onLongPress
                         )
                     } else {
@@ -4329,7 +4382,7 @@ private fun VoiceUploadMark(progress: Float, failed: Boolean, color: Color) {
     val d = IqTheme.dimens
     val shown by animateFloatAsState(progress, label = "voice upload")
     if (failed) {
-        Icon(IqIcons.Close, "Not sent", Modifier.size(d.iconSm), tint = color)
+        Icon(IqIcons.Send, "Not sent. Tap to try again", Modifier.size(d.iconSm), tint = color)
     } else {
         CircularProgressIndicator(
             progress = { shown },
@@ -4387,7 +4440,8 @@ private fun UploadProgress(progress: Float, failed: Boolean) {
         contentAlignment = Alignment.Center
     ) {
         if (failed) {
-            Icon(IqIcons.Close, "Upload failed", Modifier.size(d.icon), tint = Color.White)
+            // Not a cross: the tap sends it again, and a cross says throw it away.
+            Icon(IqIcons.Send, "Not sent. Tap to try again", Modifier.size(d.icon), tint = Color.White)
         } else {
             CircularProgressIndicator(
                 progress = { shown },
@@ -4835,7 +4889,12 @@ private fun AwakeForVoice(recording: Boolean) {
 }
 
 @Composable
-private fun VoiceBubble(message: Message, onLongPress: () -> Unit = {}) {
+private fun VoiceBubble(
+    message: Message,
+    /** What the button does instead while the upload is one that failed. */
+    onRetry: () -> Unit = {},
+    onLongPress: () -> Unit = {}
+) {
     val d = IqTheme.dimens
     val context = LocalContext.current
     val token = remember { SessionStore(context).token }
@@ -4906,8 +4965,11 @@ private fun VoiceBubble(message: Message, onLongPress: () -> Unit = {}) {
                     // down the button stays live, because a tap then means "never
                     // mind" - the one thing a spinner on its own cannot offer.
                     .combinedClickable(
-                        enabled = !sending,
-                        onClick = { VoicePlayer.toggle(context, token, message.id) },
+                        enabled = !sending || message.uploadFailed,
+                        onClick = {
+                            if (message.uploadFailed) onRetry()
+                            else VoicePlayer.toggle(context, token, message.id)
+                        },
                         onLongClick = onLongPress
                     ),
                 contentAlignment = Alignment.Center

@@ -5,6 +5,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
+import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
 /**
@@ -244,7 +245,7 @@ interface ChatDao {
      * Oldest first, which is the order they were picked in.
      *
      * Read at start-up: anything here is an upload that was interrupted, and the
-     * bytes are still in the cache waiting for it to be tried again.
+     * bytes are still on this phone waiting for it to be tried again.
      */
     @Query("SELECT * FROM uploads ORDER BY createdAt ASC")
     suspend fun uploads(): List<UploadRow>
@@ -254,6 +255,14 @@ interface ChatDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun putUpload(row: UploadRow)
+
+    /** Rewrites a row that is still there. 0 when it has been given up on meanwhile. */
+    @Update
+    suspend fun changeUpload(row: UploadRow): Int
+
+    /** Notes how far one has got. 0 when it has been given up on meanwhile. */
+    @Query("UPDATE uploads SET mediaId = :mediaId, stage = :stage WHERE clientId = :clientId")
+    suspend fun setUploadStage(clientId: String, mediaId: String, stage: Int): Int
 
     @Query("DELETE FROM uploads WHERE clientId = :clientId")
     suspend fun dropUpload(clientId: String)
