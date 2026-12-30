@@ -129,6 +129,8 @@ data class Message(
     val uploadFailed: Boolean = false,
     /** Why, in words for the person. */
     val uploadError: String = "",
+    /** Bytes it would take to send it whole, when that is a choice to be made. 0 when not. */
+    val uploadFullSize: Long = 0L,
     /**
      * The card under a link, once the server has fetched the page.
      *

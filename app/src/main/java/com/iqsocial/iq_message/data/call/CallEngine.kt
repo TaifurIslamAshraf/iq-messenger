@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import com.iqsocial.iq_message.data.remote.CallConnection
 import io.livekit.android.LiveKit
 import io.livekit.android.events.RoomEvent
@@ -13,11 +14,14 @@ import io.livekit.android.room.participant.ConnectionQuality
 import io.livekit.android.room.participant.Participant
 import io.livekit.android.room.track.VideoTrack
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import livekit.org.webrtc.VideoSink
 
 /**
  * The media half of a call: one LiveKit room, and the tracks in it.
@@ -264,12 +268,19 @@ object CallEngine {
         leaving = false
         // Also here: a call can be joined from a push before init has run.
         TunedCameraProvider.register()
-        // The room made while it rang, with the camera already open in it - see
-        // [prepareCamera]. Only if it was made for the same kind of call; otherwise
-        // it is let go, lens and all, before a new one is made.
-        val reuse = staged?.takeIf { stagedGroup == group && video }
+        // Whatever was not opened early by now is opened below instead.
+        warmUp?.cancel()
+        warmUp = null
+        // The audio session taken as Answer was pressed is the call's from here, and
+        // [clear] is what gives it back.
+        val audioUp = stagedAudio
+        stagedAudio = false
+        // The room made while it rang, with whatever is already open in it - see
+        // [prepareCamera] and [prepareAnswer]. Only if it was made for the same kind
+        // of call; otherwise it is let go, lens and all, before a new one is made.
+        val reuse = staged?.takeIf { stagedGroup == group && (video || warmCamera == null) }
         if (reuse != null) staged = null else releaseStaged()
-        val created = reuse ?: createRoom(context)
+        val created = reuse ?: createRoom(context, group)
         startedAsVideo = video
         room = created
 
@@ -282,8 +293,12 @@ object CallEngine {
         // Both are decided when the audio session starts, not later.
         //
         // On the retry it is still up from the first try - see [clear] - and stays
-        // where it is, loudspeaker included if that was pressed in the meantime.
-        CallAudio.begin(context, if (retry) CallAudio.defaultRoute(context, video) else CallAudio.route)
+        // where it is, loudspeaker included if that was pressed in the meantime. The
+        // same goes for one taken as Answer was pressed.
+        CallAudio.begin(
+            context,
+            if (retry && !audioUp) CallAudio.defaultRoute(context, video) else CallAudio.route
+        )
 
         // The microphone, opened now and published when there is a room to publish
         // to. Opening it costs the time the audio stack takes to come up - the
@@ -291,7 +306,7 @@ object CallEngine {
         // the join meant the first word or two of every call went nowhere. This is
         // what `prewarm` is for: it starts the recording before anything is
         // published, so the stack is already running when the call connects.
-        openMic(created)
+        openMic(context, created)
 
         // The camera is opened here, beside the room rather than after it.
         //
@@ -303,7 +318,7 @@ object CallEngine {
         // is still ringing. Publishing is what needs the room, and that still
         // waits; this only means the picture is ready the moment there is
         // somewhere to send it.
-        if (video) openCamera(created)
+        if (video) openCamera(context, created)
 
         events = scope.launch {
             created.events.collect { event ->
@@ -431,48 +446,160 @@ object CallEngine {
                 return@launch
             }
             connected = true
-            // Audio first. A call with no picture is a call; a call with no sound is
-            // not, so the microphone is never left behind a camera that may fail.
-            val mic = warmMic
-            val micUp = mic != null && runCatching {
-                created.localParticipant.publishAudioTrack(mic)
-            }.getOrDefault(false)
-            if (!micUp && mic != null) {
-                // Let the recording go before the slow path opens its own, for the
-                // same reason as the camera: two of them is one too many.
-                warmMic = null
-                runCatching { mic.stopPrewarm() }
-                runCatching { mic.stop() }
-            }
-            if (micUp) {
-                micOn = true
-            } else {
-                runCatching { created.localParticipant.setMicrophoneEnabled(true) }
-                    .onSuccess { micOn = true }
-            }
-            if (video) {
-                val warm = warmCamera
-                val published = warm != null && runCatching {
-                    created.localParticipant.publishVideoTrack(warm)
-                }.getOrDefault(false)
-                // Would not go up, so the lens is let go before anything else
-                // tries to open it: a second camera track while this one still
-                // holds the camera is a second track that cannot start.
-                if (!published && warm != null) {
-                    warmCamera = null
-                    localVideo = null
-                    runCatching { warm.stopCapture() }
-                    runCatching { warm.stop() }
-                    runCatching { warm.dispose() }
-                }
-                // The slow path makes a track of its own. It also covers the
-                // camera being refused at the moment the call began and granted a
-                // second later.
-                if (published || enableCamera(created)) cameraOn = true
-            }
-            refresh(created)
+            CallTiming.mark("room_connected")
+            rememberServer(app, connection.url)
+            // Both at once. Each publish waits on the server's answer, and the
+            // picture used to wait out the sound's before asking for its own. The
+            // sound is still asked for first - started undispatched, so its request
+            // is on its way before the camera's is made - and neither can hold up
+            // or fail the other.
+            launch(start = CoroutineStart.UNDISPATCHED) { publishMic(app, created) }
+            if (video) publishCamera(created)
+            if (room === created) refresh(created)
         }
     }
+
+    /**
+     * Sends the microphone, opened early if it could be.
+     *
+     * Hung up while it was going out, nothing more is touched: [clear] has let go of
+     * what this was sending, and what is open by then may be the next call's.
+     */
+    private suspend fun publishMic(app: Context, r: Room) {
+        // Not without the permission. The SDK makes and publishes the track all the
+        // same, and it is silent for good - while [micOn] says it is working.
+        // [permissionGranted] comes back here once it is allowed.
+        if (warmMic == null && !granted(app, android.Manifest.permission.RECORD_AUDIO)) return
+        sendingMic = r
+        try {
+            sendMic(r)
+        } finally {
+            if (sendingMic === r) sendingMic = null
+        }
+    }
+
+    private suspend fun sendMic(r: Room) {
+        val mic = warmMic
+        val up = mic != null && runCatching {
+            r.localParticipant.publishAudioTrack(mic)
+        }.getOrDefault(false)
+        if (room !== r) return
+        if (up) {
+            micOn = true
+            return
+        }
+        if (mic != null) {
+            // Let the recording go before the slow path opens its own, for the
+            // same reason as the camera: two of them is one too many.
+            warmMic = null
+            runCatching { mic.stopPrewarm() }
+            runCatching { mic.stop() }
+        }
+        runCatching { r.localParticipant.setMicrophoneEnabled(true) }
+            .onSuccess { if (room === r) micOn = true }
+    }
+
+    /** Sends the camera, opened early if it could be. See [publishMic] on hanging up. */
+    private suspend fun publishCamera(r: Room) {
+        sendingCamera = r
+        try {
+            sendCamera(r)
+        } finally {
+            if (sendingCamera === r) sendingCamera = null
+        }
+    }
+
+    private suspend fun sendCamera(r: Room) {
+        val warm = warmCamera
+        val published = warm != null && runCatching {
+            r.localParticipant.publishVideoTrack(warm)
+        }.getOrDefault(false)
+        if (room !== r) return
+        // Would not go up, so the lens is let go before anything else tries to
+        // open it: a second camera track while this one still holds the camera is
+        // a second track that cannot start.
+        if (!published && warm != null) {
+            warmCamera = null
+            localVideo = null
+            runCatching { warm.stopCapture() }
+            runCatching { warm.stop() }
+            runCatching { warm.dispose() }
+        }
+        // The slow path makes a track of its own. It also covers the camera being
+        // refused at the moment the call began and granted a second later.
+        if ((published || enableCamera(r)) && room === r) {
+            cameraOn = true
+            reattachSelfView()
+        }
+    }
+
+    /** The room whose microphone or camera is on its way out, so neither is sent twice. */
+    private var sendingMic: Room? = null
+    private var sendingCamera: Room? = null
+
+    /**
+     * The microphone or camera was allowed during the call: opens and sends it.
+     *
+     * For a call that began without - answered from its notification or on a locked
+     * phone. Before the join is through it is only opened, and the join sends it; after,
+     * it is sent from here. Tried a few times, a second apart: the camera can still be
+     * held by whatever had it last, or the line be down for a moment.
+     *
+     * No room yet means the call is still being answered, and [connect] opens both.
+     */
+    fun permissionGranted(context: Context, camera: Boolean) {
+        val r = room ?: return
+        val app = context.applicationContext
+        // Android 14 refuses a microphone service to an app without the microphone, so
+        // the one this call was given has stopped. Started again it is accepted; one
+        // still running only posts its notification again, with the camera added.
+        CallService.start(app)
+        scope.launch { recoverMic(app, r) }
+        if (camera) scope.launch { recoverCamera(app, r) }
+    }
+
+    private suspend fun recoverMic(app: Context, r: Room) {
+        repeat(GRANT_TRIES) {
+            if (room !== r || micOn) return
+            if (!granted(app, android.Manifest.permission.RECORD_AUDIO)) return
+            if (!connected) {
+                openMic(app, r)
+                if (warmMic != null) return
+            } else if (sendingMic !== r) {
+                openMic(app, r)
+                publishMic(app, r)
+                if (micOn) return
+            }
+            delay(GRANT_RETRY_MS)
+        }
+    }
+
+    private suspend fun recoverCamera(app: Context, r: Room) {
+        repeat(GRANT_TRIES) {
+            if (room !== r || cameraOn) return
+            if (!granted(app, android.Manifest.permission.CAMERA)) return
+            if (!connected) {
+                openCamera(app, r)
+                if (warmCamera != null) {
+                    reattachSelfView()
+                    return
+                }
+            } else if (sendingCamera !== r) {
+                publishCamera(r)
+                if (room !== r) return
+                refresh(r)
+                if (cameraOn) return
+            }
+            delay(GRANT_RETRY_MS)
+        }
+    }
+
+    /**
+     * Counts up each time the microphone is switched on without the permission for it.
+     * `CallPermissions` asks when it does; until then the button has nothing to turn on.
+     */
+    var micAsked by mutableStateOf(0)
+        private set
 
     /**
      * LiveKit's own audio handling is switched off. By default it runs Twilio's
@@ -482,9 +609,9 @@ object CallEngine {
      * deciding where the sound goes is one too many; [CallAudio] already takes the
      * focus and the mode and follows headsets, so it is the only one now.
      */
-    private fun createRoom(context: Context): Room = LiveKit.create(
+    private fun createRoom(context: Context, group: Boolean): Room = LiveKit.create(
         appContext = context.applicationContext,
-        options = roomOptions(),
+        options = roomOptions(group),
         overrides = io.livekit.android.LiveKitOverrides(
             audioOptions = io.livekit.android.AudioOptions(
                 audioHandler = io.livekit.android.audio.NoAudioHandler(),
@@ -506,16 +633,108 @@ object CallEngine {
     )
 
     /**
-     * A room made while a video call is still ringing, not joined, holding the camera
-     * open so that answering does not wait for the lens.
+     * A room made while a call is still ringing or being answered, not joined,
+     * holding what is already open for it - the camera while a video call rings, the
+     * microphone too once Answer is pressed.
      *
      * Opening a camera takes most of a second, and it used to start only once the
      * call was answered - so the first thing an answered video call showed was a
      * blank square. Nothing is sent from here: publishing still waits for [connect],
      * which picks this room up instead of making its own.
+     *
+     * Everything in it is let go by [releaseStaged], which [disconnect] always calls.
      */
     private var staged by mutableStateOf<Room?>(null)
     private var stagedGroup = false
+
+    /** The call's audio session was taken as Answer was pressed, ahead of the room. */
+    @Volatile
+    private var stagedAudio = false
+
+    /** The microphone and camera being opened for an answer; see [prepareAnswer]. */
+    private var warmUp: Job? = null
+
+    /** The connection to the media server being got ready; see [warmServer]. */
+    private var warmLink: Job? = null
+
+    /**
+     * A room for a call that is ringing here, made before it is answered, and the
+     * way to the media server got ready with it.
+     */
+    fun prepareRoom(context: Context, group: Boolean): Room? {
+        if (room != null) return null
+        staged?.let { if (stagedGroup == group) return it }
+        releaseStaged()
+        // Also here: a call can ring from a push before init has run.
+        TunedCameraProvider.register()
+        val created = runCatching { createRoom(context, group) }.getOrNull() ?: return null
+        staged = created
+        stagedGroup = group
+        warmServer(context, created)
+        return created
+    }
+
+    /**
+     * Looks up the media server and shakes hands with it before there is a token.
+     *
+     * The address only arrives with the answer to `/accept`, so this uses the last
+     * one a call joined. Nothing depends on it: wrong, stale or failed, the join
+     * goes ahead exactly as it would have.
+     */
+    private fun warmServer(context: Context, r: Room) {
+        val url = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_SERVER, null)
+        if (url.isNullOrBlank()) return
+        warmLink?.cancel()
+        warmLink = scope.launch { runCatching { r.prepareConnection(url) } }
+    }
+
+    /** The address only. The token is for one person in one call and is never kept. */
+    private fun rememberServer(context: Context, url: String) {
+        if (url.isBlank()) return
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (prefs.getString(KEY_SERVER, null) != url) {
+            prefs.edit().putString(KEY_SERVER, url).apply()
+        }
+    }
+
+    /**
+     * Opens everything an answered call needs while the server is still being told.
+     *
+     * The audio session, the microphone and the camera used to wait for `/accept` to
+     * come back, though none of them needs it. [connect] picks up what is open here
+     * and opens whatever is not.
+     *
+     * Not before the app is on screen: a call answered from its notification gets
+     * here as the activity is being made, and Android refuses the camera, the
+     * microphone and audio focus to an app that is not in front yet.
+     *
+     * [wanted] is asked once it is all open. The end of a call can arrive on another
+     * thread in the middle of this, and would then have found nothing to close.
+     */
+    fun prepareAnswer(context: Context, video: Boolean, group: Boolean, wanted: () -> Boolean) {
+        val app = context.applicationContext
+        if (prepareRoom(app, group) == null) return
+        warmUp?.cancel()
+        warmUp = scope.launch {
+            snapshotFlow { CallWindow.appInFront }.first { it }
+            warmUp = null
+            val r = staged
+            if (r == null || room != null) return@launch
+            if (appContext == null) init(app)
+            CallAudio.begin(app, CallAudio.defaultRoute(app, video))
+            stagedAudio = true
+            // Only with the permission: a track made without it records nothing, and
+            // would be the one published after it had been granted.
+            if (granted(app, android.Manifest.permission.RECORD_AUDIO)) openMic(app, r)
+            if (video && granted(app, android.Manifest.permission.CAMERA)) openCamera(app, r)
+            if (!wanted()) releaseStaged()
+        }
+    }
+
+    private fun granted(context: Context, permission: String): Boolean =
+        androidx.core.content.ContextCompat.checkSelfPermission(context, permission) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
 
     /**
      * Opens the camera for a video call that is ringing here.
@@ -525,30 +744,43 @@ object CallEngine {
      * published as a black picture. Returns whether the camera is open.
      */
     fun prepareCamera(context: Context, group: Boolean): Boolean {
-        if (room != null) return false
-        if (staged != null) return warmCamera != null
-        TunedCameraProvider.register()
-        val created = runCatching { createRoom(context) }.getOrNull() ?: return false
-        staged = created
-        stagedGroup = group
-        openCamera(created)
-        // Refused - no permission yet, the lens busy - so there is nothing to keep.
-        if (warmCamera == null) releaseStaged()
+        val r = prepareRoom(context, group) ?: return false
+        // Refused - no permission yet, the lens busy - and the room is kept for the
+        // next try, with its connection already warmed.
+        openCamera(context, r)
         return warmCamera != null
     }
 
     /**
-     * Lets go of the ringing-time camera and its room.
+     * Lets go of everything opened ahead of the call: the room, the camera, the
+     * microphone, the audio session, and whatever was still being opened.
      *
-     * For a call declined, missed or ended while it rang, and for the app leaving the
+     * For a call declined, missed or ended while it rang, for an answer the server
+     * refused or that was hung up before it came back, and for the app leaving the
      * screen while it rings - a camera the system takes back would otherwise be the
      * one published once the call is answered.
      */
     fun releaseStaged() {
-        val r = staged ?: return
+        warmUp?.cancel()
+        warmUp = null
+        warmLink?.cancel()
+        warmLink = null
+        if (stagedAudio) {
+            stagedAudio = false
+            CallAudio.end()
+        }
+        val r = staged
         staged = null
-        // Joined meanwhile: the camera is the call's now, and not this to close.
+        // Joined meanwhile: these are the call's now, and not this to close. Asked
+        // even with no room held: one let go of from another thread can have had
+        // its microphone opened a moment later.
         if (room == null) {
+            warmMic?.let { track ->
+                warmMic = null
+                runCatching { track.stopPrewarm() }
+                runCatching { track.stop() }
+                runCatching { track.dispose() }
+            }
             warmCamera?.let { track ->
                 warmCamera = null
                 runCatching { track.stopCapture() }
@@ -559,12 +791,17 @@ object CallEngine {
             cameraOn = false
             frontCamera = true
         }
-        runCatching { r.release() }
+        runCatching { r?.release() }
     }
 
     fun toggleMic() {
         val r = room ?: return
         val want = !micOn
+        val app = appContext
+        if (want && app != null && !granted(app, android.Manifest.permission.RECORD_AUDIO)) {
+            micAsked++
+            return
+        }
         scope.launch {
             runCatching { r.localParticipant.setMicrophoneEnabled(want) }
                 .onSuccess { micOn = want }
@@ -915,6 +1152,8 @@ object CallEngine {
         // Said before the room is touched, so the `Disconnected` this causes is
         // read as a hang-up rather than as the line going dead.
         leaving = true
+        dropFirstFrame()
+        CallTiming.stop()
         runCatching { room?.disconnect() }
         runCatching { room?.release() }
         clear()
@@ -947,6 +1186,7 @@ object CallEngine {
                 runCatching { track.dispose() }
             }
         }
+        dropFirstFrame()
         // Back to whatever the phone was doing before the call took the stream.
         if (!keepAudio) CallAudio.end()
         events?.cancel()
@@ -1131,8 +1371,11 @@ object CallEngine {
      * failure: the call connects muted and the ordinary path tries again once there
      * is a room, by which time the person may have granted it.
      */
-    private fun openMic(r: Room) {
+    private fun openMic(context: Context, r: Room) {
         if (warmMic != null) return
+        // Asked here, because the SDK does not refuse: it makes a track that records
+        // nothing, which would then be the one published.
+        if (!granted(context, android.Manifest.permission.RECORD_AUDIO)) return
         runCatching {
             val track = r.localParticipant.createAudioTrack()
             track.prewarm()
@@ -1159,8 +1402,9 @@ object CallEngine {
      * goes on without a picture and the ordinary path tries again once there is a
      * room, by which time the person may well have granted it.
      */
-    private fun openCamera(r: Room) {
+    private fun openCamera(context: Context, r: Room) {
         if (warmCamera != null) return
+        if (!granted(context, android.Manifest.permission.CAMERA)) return
         runCatching {
             val track = r.localParticipant.createVideoTrack(videoProcessor = cameraFilter)
             track.start()
@@ -1249,6 +1493,33 @@ object CallEngine {
                 screen = shared != null
             )
         }
+        timeFirstFrame(remoteVideo)
+    }
+
+    /** What is waiting for the other side's first picture, for [CallTiming] only. */
+    private var firstFrame: Pair<VideoTrack, VideoSink>? = null
+
+    /** Notes when the first picture from the other side is ready to draw, once. */
+    private fun timeFirstFrame(track: VideoTrack?) {
+        if (track == null || !CallTiming.running || firstFrame?.first === track) return
+        dropFirstFrame()
+        val seen = java.util.concurrent.atomic.AtomicBoolean(false)
+        val sink = VideoSink {
+            if (seen.compareAndSet(false, true)) {
+                CallTiming.mark("first_remote_video_frame")
+                CallTiming.stop()
+                // Not from here: this is the decoder's own thread.
+                scope.launch { if (firstFrame?.first === track) dropFirstFrame() }
+            }
+        }
+        firstFrame = track to sink
+        runCatching { track.addRenderer(sink) }
+    }
+
+    private fun dropFirstFrame() {
+        val (track, sink) = firstFrame ?: return
+        firstFrame = null
+        runCatching { track.removeRenderer(sink) }
     }
 
     /** One other person in the room, and what they are sending. */
@@ -1265,26 +1536,30 @@ object CallEngine {
     /**
      * How the picture is captured, encoded and sent.
      *
-     * - **Two layers, every call**: the camera at full size, and one small
+     * - **Two layers in a group**: the camera at full size, and one small
      *   fallback ([LOW_LAYER], 320x180 at 15 fps, 150 kbps). With a single layer a
      *   viewer on a weak line could only be sent the full picture or nothing, and
      *   the server chose nothing - a frozen call. The small layer is what it sends
      *   instead. Not the SDK's default three: the middle one was a third encode on
      *   phones that encode in software, for a viewer the small one serves.
+     * - **One layer between two people.** There is one viewer, and with nothing
+     *   between 180p and 720p they were held on the small layer, blurred, for the
+     *   first fifteen or twenty seconds. With one layer the sender's own bandwidth
+     *   estimate shapes the picture instead. A two-person call that somebody is
+     *   added to keeps the layer it started with.
      * - **Speech-rate audio** ([AudioPresets.SPEECH], 24 kbps) with DTX and RED.
      *   The SDK's default is music-rate, 48 kbps, and with RED that was close to
      *   100 kbps of voice - most of a weak line before any picture.
-     * - **720p at 30 fps, at most 1.5 Mbps.** A ceiling, not a target: WebRTC's
-     *   own bandwidth estimate still brings bitrate, then size and frame rate,
-     *   down on a weak connection. Was 540p / 800 kbps; raised for a sharper
-     *   picture on good networks.
+     * - **720p at 30 fps, at most 1.2 Mbps between two people and 1.5 Mbps in a
+     *   group.** A ceiling, not a target: WebRTC's own bandwidth estimate still
+     *   brings bitrate, then size and frame rate, down on a weak connection. Was
+     *   540p / 800 kbps; raised for a sharper picture on good networks.
      * - **VP8**, not H.264. H.264 was tried for its hardware encoders and froze
      *   calls: WebRTC scales a hardware H.264 encoder down hard - the Redmi's went
      *   to 160x284 - and rebuilds it at every new size, and each rebuild is a
      *   stop while the other side waits for a fresh keyframe.
-     * - **Dynacast on, adaptive stream off.** With two layers there is something
-     *   to choose between, so the sender stopping a layer nobody watches earns its
-     *   keep. Adaptive stream stays off: on the OPPO it reported the picture as
+     * - **Dynacast on, adaptive stream off.** The sender stops a layer nobody
+     *   watches, which earns its keep with two of them. Adaptive stream stays off: on the OPPO it reported the picture as
      *   160x284 and stopped it for fifteen seconds at a time while the view was
      *   plainly on screen. The small layer does not need it - the server drops a
      *   viewer to it from its own estimate of their line.
@@ -1292,9 +1567,9 @@ object CallEngine {
      * The capture defaults - echo cancellation, noise suppression, gain control -
      * are the SDK's own and are left alone.
      */
-    private fun roomOptions(): io.livekit.android.RoomOptions {
+    private fun roomOptions(group: Boolean): io.livekit.android.RoomOptions {
         val encoding = io.livekit.android.room.track.VideoEncoding(
-            /* maxBitrate = */ VIDEO_MAX_BITRATE,
+            /* maxBitrate = */ if (group) GROUP_VIDEO_MAX_BITRATE else VIDEO_MAX_BITRATE,
             /* maxFps = */ VIDEO_FPS
         )
         return io.livekit.android.RoomOptions(
@@ -1312,14 +1587,14 @@ object CallEngine {
             ),
             videoTrackPublishDefaults = io.livekit.android.room.participant.VideoTrackPublishDefaults(
                 videoEncoding = encoding,
-                simulcast = true,
+                simulcast = group,
                 videoCodec = io.livekit.android.room.track.VideoCodec.VP8.codecName,
-                simulcastLayers = listOf(LOW_LAYER)
+                simulcastLayers = if (group) listOf(LOW_LAYER) else null
             )
         )
     }
 
-    /** The one fallback layer under the full picture: 320x180, 15 fps, 150 kbps. */
+    /** A group's one fallback layer under the full picture: 320x180, 15 fps, 150 kbps. */
     private val LOW_LAYER = object : io.livekit.android.room.track.VideoPreset {
         override val capture = io.livekit.android.room.track.VideoCaptureParameter(320, 180, 15)
         override val encoding = io.livekit.android.room.track.VideoEncoding(150_000, 15)
@@ -1352,8 +1627,14 @@ object CallEngine {
     private const val VIDEO_HEIGHT = 720
     private const val VIDEO_FPS = 30
 
-    /** Ceiling on what the camera is sent at, in bits per second. */
-    private const val VIDEO_MAX_BITRATE = 1_500_000
+    /** Ceiling on what the camera is sent at between two people, in bits per second. */
+    private const val VIDEO_MAX_BITRATE = 1_200_000
+
+    /** The same for the full layer of a group call. */
+    private const val GROUP_VIDEO_MAX_BITRATE = 1_500_000
+
+    private const val PREFS = "call_engine"
+    private const val KEY_SERVER = "media_server"
 
     /** How long after a screen share ends before the camera is opened again. */
     private const val CAMERA_RETURN_MS = 400L
@@ -1364,5 +1645,40 @@ object CallEngine {
     /** How long after the camera goes on the self-view is made again. */
     private const val SELF_VIEW_SETTLE_MS = 700L
 
+    /** How often, and how far apart, a device allowed mid-call is tried. */
+    private const val GRANT_TRIES = 4
+    private const val GRANT_RETRY_MS = 1_000L
+
     private const val SHARE_TAG = "ScreenShare"
+}
+
+/**
+ * How long each step from pressing Answer to seeing the other person took.
+ *
+ * `adb logcat -s CallTiming`. Each line is the time since the press, so the wait for
+ * the server's `/accept` can be told from the wait for the room.
+ */
+internal object CallTiming {
+
+    private const val TAG = "CallTiming"
+
+    @Volatile
+    private var from = 0L
+
+    val running: Boolean get() = from > 0L
+
+    fun start() {
+        from = android.os.SystemClock.elapsedRealtime()
+        android.util.Log.d(TAG, "accept_tap 0ms")
+    }
+
+    fun mark(step: String) {
+        val began = from
+        if (began <= 0L) return
+        android.util.Log.d(TAG, "$step +${android.os.SystemClock.elapsedRealtime() - began}ms")
+    }
+
+    fun stop() {
+        from = 0L
+    }
 }

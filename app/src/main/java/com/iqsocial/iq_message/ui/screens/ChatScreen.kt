@@ -152,6 +152,7 @@ import com.iqsocial.iq_message.data.media.PhotoQuality
 import com.iqsocial.iq_message.data.media.RemoteImage
 import com.iqsocial.iq_message.data.media.Sounds
 import com.iqsocial.iq_message.data.media.UploadQueue
+import com.iqsocial.iq_message.data.media.VideoTrim
 import com.iqsocial.iq_message.data.media.VoicePlayer
 import com.iqsocial.iq_message.data.media.VoiceRecorder
 import com.iqsocial.iq_message.data.media.VoiceWaveforms
@@ -479,6 +480,12 @@ fun ChatScreen(
                         add(upload.toBubble())
                         return@forEachIndexed
                     }
+                    // The server's copy is here - the socket can bring it before the
+                    // send is even answered - and the picture is not yet filed under
+                    // its id. Drawn from this phone until it is, or the bubble goes
+                    // looking for it on the server and stays empty when it is not there.
+                    add(bubble.copy(localUri = upload.picture.toString()))
+                    return@forEachIndexed
                 }
                 add(bubble)
             }
@@ -1380,6 +1387,14 @@ fun ChatScreen(
         }
     }
 
+    /** Waiting to be looked at before they go: from the system picker, or too big to go whole. */
+    var toTrim by remember(conversationId) { mutableStateOf<List<android.net.Uri>>(emptyList()) }
+    var trimsMade by remember(conversationId) {
+        mutableStateOf<Map<android.net.Uri, VideoTrim>>(emptyMap())
+    }
+    var mutedMade by remember(conversationId) { mutableStateOf<Set<android.net.Uri>>(emptySet()) }
+    val editsMade = remember(conversationId) { ImageEdits() }
+
     /**
      * Hands the file to [UploadQueue] and returns.
      *
@@ -1393,21 +1408,30 @@ fun ChatScreen(
      * was to show nothing until the server had the bytes - on the grounds that a
      * bubble before then claims something untrue. The progress is what makes it
      * honest: the bubble says "this is going", not "this is sent".
+     *
+     * [trim] is the part of a video to send, when it is not all of it, and [muted] sends
+     * it without its sound.
      */
-    fun sendMedia(uri: android.net.Uri) {
+    fun sendMedia(uri: android.net.Uri, trim: VideoTrim? = null, muted: Boolean = false) {
         val authToken = token ?: return
         threadError = null
         scope.launch {
             // Size first: a video over the limit is refused here, at once, rather
             // than copied in full and then refused by the queue.
-            MediaPreparer.refusal(context, uri)?.let {
-                threadError = it
+            MediaPreparer.refusal(context, uri, trim)?.let {
+                // Too big whole is not too big to send a part of, so that is offered
+                // instead: the screen it opens says why.
+                if (trim == null && MediaPreparer.isVideo(context, uri)) {
+                    // Muted there as well, or sending a part would send its sound.
+                    if (muted) mutedMade = mutedMade + uri
+                    toTrim = toTrim + uri
+                } else threadError = it
                 return@launch
             }
             // Measured here rather than in the queue so the bubble is the right
             // shape from its first frame; the queue would only learn it after the
             // file had been read, which is a visible jump.
-            val shape = MediaPreparer.shapeOf(context, uri)
+            val shape = MediaPreparer.shapeOf(context, uri, video = trim != null || muted)
             UploadQueue.enqueue(
                 context = context.applicationContext,
                 token = authToken,
@@ -1419,7 +1443,9 @@ fun ChatScreen(
                 // Read at the moment of sending, and carried on the queued item from
                 // there - flipping the switch afterwards must not change what is
                 // already on its way.
-                hd = PhotoQuality.hd
+                hd = PhotoQuality.hd,
+                trim = trim,
+                muteAudio = muted
             )
             replyingTo = null
             trayOpen = false
@@ -1481,7 +1507,11 @@ fun ChatScreen(
     // app may see rather than granting it the whole gallery.
     val mediaPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
-    ) { picked -> picked?.let { sendMedia(it) } }
+    ) { picked ->
+        // Shown first, so that a video can be cut and a photo drawn on. This picker is the
+        // only way to one too old for the tray, and it has no such step of its own.
+        picked?.let { uri -> toTrim = toTrim + uri }
+    }
 
     /**
      * Hands the recording to [UploadQueue], exactly as a picked photo is handed over.
@@ -1886,7 +1916,10 @@ fun ChatScreen(
                                     onRetryUpload = {
                                         token?.let { UploadQueue.retry(context, it, message.id) }
                                     },
-                                    onCancelUpload = { UploadQueue.discard(context, message.id) }
+                                    onCancelUpload = { UploadQueue.discard(context, message.id) },
+                                    onSendWhole = {
+                                        token?.let { UploadQueue.sendWhole(context, it, message.id) }
+                                    }
                                 )
                             }
                         }
@@ -2006,9 +2039,10 @@ fun ChatScreen(
 
             if (trayOpen) {
                 MediaTray(
-                    onPick = { uri ->
+                    recipient = person.name,
+                    onPick = { uri, trim, muted ->
                         trayOpen = false
-                        sendMedia(uri)
+                        sendMedia(uri, trim, muted)
                     },
                     onOpenCamera = { openCamera() },
                     onDismiss = { trayOpen = false },
@@ -2190,13 +2224,45 @@ fun ChatScreen(
         )
     }
 
+    if (toTrim.isNotEmpty()) {
+        VideoTrimScreen(
+            items = toTrim,
+            trims = trimsMade,
+            muted = mutedMade,
+            edits = editsMade,
+            recipient = person.name,
+            onTrim = { uri, trim ->
+                trimsMade = if (trim == null) trimsMade - uri else trimsMade + (uri to trim)
+            },
+            onMute = { uri, on -> mutedMade = if (on) mutedMade + uri else mutedMade - uri },
+            onSend = { made ->
+                val going = toTrim
+                val cuts = trimsMade
+                val silent = mutedMade
+                toTrim = emptyList()
+                trimsMade = emptyMap()
+                mutedMade = emptySet()
+                editsMade.clear()
+                going.forEach { sendMedia(made[it] ?: it, cuts[it], it in silent) }
+            },
+            onDismiss = {
+                toTrim = emptyList()
+                trimsMade = emptyMap()
+                mutedMade = emptySet()
+                editsMade.clear()
+            }
+        )
+    }
+
     viewing?.let { shot ->
         MediaViewer(
             messageId = shot.id,
             video = shot.mediaKind == "video",
             // What the bubble already has, so the screen is never blank while the
             // full file is fetched.
-            placeholder = MediaCache.peek(shot.id) ?: MediaCache.peekTiny(shot.id),
+            placeholder = shot.localUri.takeIf { it.isNotBlank() }
+                ?.let { DeviceGallery.peekPreview(android.net.Uri.parse(it)) }
+                ?: MediaCache.peek(shot.id) ?: MediaCache.peekTiny(shot.id),
             onDismiss = { viewing = null }
         )
     }
@@ -2344,7 +2410,8 @@ private fun ChatMessage.toBubble(
         call != null -> MessageKind.CALL
         type == "call_request" -> MessageKind.CALL_REQUEST
         type == "request_accepted" -> MessageKind.REQUEST_ACCEPTED
-        type == "voice" -> MessageKind.VOICE
+        // A song or a sound file is played where it is, as a recording is.
+        type == "voice" || type == "audio" -> MessageKind.VOICE
         else -> MessageKind.TEXT
     },
     call = call?.let { CallNote(video = it.video, missed = it.missed, seconds = it.duration) },
@@ -2377,7 +2444,9 @@ private fun ChatMessage.toBubble(
     },
     voiceLength = media?.durationMs?.let { ms ->
         val total = ms / 1000
-        "%d:%02d".format(total / 60, total % 60)
+        // Audio is sent without its length, which is not one of the things the server
+        // asks for. Better its name than a length of nothing.
+        if (type == "audio" && ms <= 0L) "Audio" else "%d:%02d".format(total / 60, total % 60)
     } ?: "0:00",
     // What the server returned, or what this device measured when it recorded it.
     // Both keys, because a recording is measured before it has a server id: it is
@@ -3595,17 +3664,18 @@ private fun UploadQueue.Outgoing.toBubble(): Message = Message(
     fromMe = true,
     // A recording already carries its own shape and length, so the bubble is the
     // finished one from the first frame rather than a placeholder that is replaced.
-    kind = if (kind == "voice") MessageKind.VOICE else MessageKind.TEXT,
+    kind = if (kind == "voice" || kind == "audio") MessageKind.VOICE else MessageKind.TEXT,
     waveform = waveform,
     voiceLength = clock(durationMs),
     mediaKind = kind,
     mediaAspect = aspect,
-    localUri = uri.toString(),
+    localUri = picture.toString(),
     // The ring fills once for compressing and again for sending; the label under
     // the bubble says which.
     uploadProgress = progress,
     uploadFailed = failed,
     uploadError = error,
+    uploadFullSize = fullSize,
     status = if (failed) DeliveryStatus.FAILED else DeliveryStatus.SENDING,
     createdAt = startedAt,
     group = BubbleGroup.SINGLE
@@ -3872,7 +3942,9 @@ private fun MessageRow(
     onDeclineCall: () -> Unit = {},
     /** A photo, video or recording that did not go: sent again, or thrown away. */
     onRetryUpload: () -> Unit = {},
-    onCancelUpload: () -> Unit = {}
+    onCancelUpload: () -> Unit = {},
+    /** The same, for a video too large to go whole without being asked about. */
+    onSendWhole: () -> Unit = {}
 ) {
     val d = IqTheme.dimens
     // The swipe answers a message, and a call - or a request for one - is not one.
@@ -4193,7 +4265,10 @@ private fun MessageRow(
                 }
 
                 if (message.uploadFailed) {
-                    UploadFailed(message.uploadError, onRetryUpload, onCancelUpload)
+                    UploadFailed(
+                        message.uploadError, message.uploadFullSize,
+                        onRetryUpload, onCancelUpload, onSendWhole
+                    )
                 }
 
                 // Only the newest of your own run is marked, as Messenger marks it:
@@ -4213,7 +4288,14 @@ private fun MessageRow(
  * told about is no way out, and throwing it away should never be a guess.
  */
 @Composable
-private fun UploadFailed(why: String, onRetry: () -> Unit, onCancel: () -> Unit) {
+private fun UploadFailed(
+    why: String,
+    /** What sending it whole takes, when that is on offer. Then it is instead of a retry. */
+    fullSize: Long,
+    onRetry: () -> Unit,
+    onCancel: () -> Unit,
+    onSendWhole: () -> Unit
+) {
     val d = IqTheme.dimens
     Column(horizontalAlignment = Alignment.End) {
         Text(
@@ -4226,7 +4308,11 @@ private fun UploadFailed(why: String, onRetry: () -> Unit, onCancel: () -> Unit)
         Row {
             listOf(
                 Triple("Cancel", InkFaint, onCancel),
-                Triple("Retry", Crimson, onRetry)
+                if (fullSize > 0L) {
+                    Triple("Send ${fullSize / (1024 * 1024)} MB anyway", Crimson, onSendWhole)
+                } else {
+                    Triple("Retry", Crimson, onRetry)
+                }
             ).forEach { (label, color, action) ->
                 Text(
                     label,
@@ -4286,11 +4372,11 @@ private fun ImageBubble(
                 .fillMaxWidth()
                 .aspectRatio(message.mediaAspect.coerceIn(0.6f, 1.8f))
                 .background(CrimsonTint)
-                // The picture opens full screen. Only while it is a picture: during
-                // the upload the bubble is showing the local file behind a progress
-                // ring, and there is nothing on the server to open yet.
+                // The picture opens full screen. A photo only once it is sent: during
+                // the upload the bubble is already showing all there is of it. A video
+                // plays all the way through, from the file on this phone.
                 .then(
-                    if (message.uploadProgress < 0f || message.uploadFailed) {
+                    if (message.uploadProgress < 0f || message.uploadFailed || isVideo) {
                         Modifier.combinedClickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
@@ -4321,12 +4407,13 @@ private fun ImageBubble(
                 )
             }
             when {
-                message.uploadProgress >= 0f ->
-                    UploadProgress(message.uploadProgress, message.uploadFailed)
+                message.uploadProgress >= 0f -> {
+                    UploadProgress(message.uploadProgress, message.uploadFailed, playable = isVideo)
+                    // Known from the start for one that was cut.
+                    if (isVideo) VideoLength(message.voiceLength)
+                }
 
-                // Only once it is sent. During the upload the ring is the thing to
-                // look at, and a play mark under it would promise something that
-                // cannot happen yet.
+                // Once it is sent. During the upload the ring has a play mark of its own.
                 isVideo -> VideoMark(message.voiceLength)
             }
         }
@@ -4359,6 +4446,13 @@ private fun VideoMark(length: String) {
     ) {
         Icon(IqIcons.PlayArrow, null, Modifier.size(d.icon), tint = Color.White)
     }
+    VideoLength(length)
+}
+
+/** How long a video runs, in the corner of its picture. Nothing when that is not known. */
+@Composable
+private fun VideoLength(length: String) {
+    val d = IqTheme.dimens
     if (length.isNotBlank() && length != "0:00") {
         Box(Modifier.fillMaxSize()) {
             Text(
@@ -4384,13 +4478,16 @@ private fun VoiceUploadMark(progress: Float, failed: Boolean, color: Color) {
     if (failed) {
         Icon(IqIcons.Send, "Not sent. Tap to try again", Modifier.size(d.iconSm), tint = color)
     } else {
-        CircularProgressIndicator(
-            progress = { shown },
-            modifier = Modifier.size(d.scaled(22)),
-            color = color,
-            trackColor = color.copy(alpha = 0.3f),
-            strokeWidth = d.scaled(2)
-        )
+        Box(contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(
+                progress = { shown },
+                modifier = Modifier.size(d.scaled(28)),
+                color = color,
+                trackColor = color.copy(alpha = 0.3f),
+                strokeWidth = d.scaled(2)
+            )
+            Icon(IqIcons.PlayArrow, "Play", Modifier.size(d.scaled(14)), tint = color)
+        }
     }
 }
 
@@ -4428,7 +4525,7 @@ private fun VoiceFetchMark(color: Color) {
  * what keeps a white ring readable over a photo of any colour.
  */
 @Composable
-private fun UploadProgress(progress: Float, failed: Boolean) {
+private fun UploadProgress(progress: Float, failed: Boolean, playable: Boolean = false) {
     val d = IqTheme.dimens
     // Eased so the ring does not jump between percents on a fast connection.
     val shown by animateFloatAsState(progress, label = "upload")
@@ -4450,6 +4547,9 @@ private fun UploadProgress(progress: Float, failed: Boolean) {
                 trackColor = Color.White.copy(alpha = 0.3f),
                 strokeWidth = d.scaled(3)
             )
+            if (playable) {
+                Icon(IqIcons.PlayArrow, "Play", Modifier.size(d.scaled(18)), tint = Color.White)
+            }
         }
     }
 }
@@ -4961,11 +5061,10 @@ private fun VoiceBubble(
                     .size(d.scaled(40))
                     .clip(CircleShape)
                     .background(if (message.fromMe) Color.White else InkButton)
-                    // Nothing to play until it has been sent. While it is coming
+                    // Plays while it is still being sent, off this phone. While it is coming
                     // down the button stays live, because a tap then means "never
                     // mind" - the one thing a spinner on its own cannot offer.
                     .combinedClickable(
-                        enabled = !sending || message.uploadFailed,
                         onClick = {
                             if (message.uploadFailed) onRetry()
                             else VoicePlayer.toggle(context, token, message.id)
@@ -4979,7 +5078,9 @@ private fun VoiceBubble(
                     // In the play button's own place, because that is the control
                     // being waited for: the ring fills, and when it is gone the
                     // button underneath is the thing you wanted.
-                    sending -> VoiceUploadMark(message.uploadProgress, message.uploadFailed, mark)
+                    //
+                    // Unless it is sounding: then stopping it is what is wanted.
+                    sending && !playing -> VoiceUploadMark(message.uploadProgress, message.uploadFailed, mark)
                     // The same place again, for the other direction.
                     fetching -> VoiceFetchMark(mark)
                     unplayable -> Icon(

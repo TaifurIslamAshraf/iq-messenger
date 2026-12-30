@@ -182,7 +182,23 @@ data class UploadRow(
     /** The server's id for the bytes, once they are in storage. Blank before that. */
     val mediaId: String = "",
     /** How far it has got, one of [UploadStage]: where the next try starts from. */
-    val stage: Int = UploadStage.HELD
+    val stage: Int = UploadStage.HELD,
+    /**
+     * The part of a video that is to be sent, in milliseconds - see
+     * [com.iqsocial.iq_message.data.media.VideoTrim]. 0 and -1 for all of it.
+     *
+     * Kept because the cutting can be interrupted: without these, picking it up again
+     * would send the parts somebody had taken out.
+     */
+    val trimStartMs: Long = 0L,
+    val trimEndMs: Long = -1L,
+    /**
+     * Whether a video is to go without its sound.
+     *
+     * Kept for the same reason as the cut: picked up again without it, the upload would
+     * send what somebody had chosen not to let be heard.
+     */
+    val muteAudio: Boolean = false
 )
 
 /**

@@ -2,6 +2,7 @@ package com.iqsocial.iq_message.data.media
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.Log
 import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -13,6 +14,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
@@ -102,10 +104,19 @@ object MediaCache {
      * this phone, and the moment the server answers, the bubble becomes the
      * server's message and asks for it by that id instead. Without this it would
      * be an empty box until the same picture came back down from the server.
+     *
+     * [file] is the preview that was uploaded beside it, kept as what the server would
+     * have answered with, so it is not fetched after a restart either.
      */
-    fun seed(messageId: String, picture: ImageBitmap) {
-        if (messageId.isBlank() || cache.get(messageId) != null) return
-        cache.put(messageId, picture)
+    fun seed(messageId: String, picture: ImageBitmap?, file: File? = null) {
+        if (messageId.isBlank()) return
+        // Asked for before it was there, it may already be down as not to be had.
+        failed -= messageId
+        val kept = fileFor(messageId)
+        if (file != null && kept != null && !kept.exists()) {
+            runCatching { file.copyTo(kept) }.onFailure { kept.delete() }
+        }
+        if (picture != null && cache.get(messageId) == null) cache.put(messageId, picture)
     }
 
     /** The blurred stand-in, if this photo has ever been decoded. */
@@ -127,7 +138,11 @@ object MediaCache {
         cache.evictAll()
         tiny.evictAll()
         failed.clear()
-        cacheDir?.let { dir -> runCatching { File(dir, "media").deleteRecursively() } }
+        cacheDir?.let { dir ->
+            runCatching { File(dir, "media").deleteRecursively() }
+            runCatching { File(dir, ARRIVING).deleteRecursively() }
+            originals(dir).forEach { runCatching { it.delete() } }
+        }
     }
 
     /**
@@ -209,15 +224,178 @@ object MediaCache {
         val options = BitmapFactory.Options().apply {
             inSampleSize = sampleFor(bounds.outWidth, bounds.outHeight)
         }
-        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-        if (bitmap == null) {
+        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        if (decoded == null) {
             failed += messageId
             return null
         }
+        // Before the small one is made of it. An original, which is what comes when there
+        // is no preview, may be stored on its side.
+        val bitmap = decoded.turned(
+            turnOf(bounds.outMimeType) { bytes.inputStream() }, PreviewBitmap.MAX_EDGE
+        )
 
         rememberTiny(messageId, bitmap)
         return PreviewBitmap.prepare(bitmap).also { cache.put(messageId, it) }
     }
+
+    /* -- the whole photo, for looking at ------------------------------------- */
+
+    /** The longest edge a photo is opened at: sharp when zoomed into, and still drawable. */
+    internal const val FULL_EDGE = 2560
+
+    /** What is settled for when there is no memory for that. */
+    internal const val LESS_EDGE = 1600
+    private const val SMALL_HEAP = 192L * 1024 * 1024
+
+    /** What the originals of photos that were opened may take up on disk. */
+    private const val ORIGINAL_BYTES = 128L * 1024 * 1024
+
+    /** The name [GallerySaver] keeps them under too, so neither fetches what the other has. */
+    private const val ORIGINAL = "photo_"
+
+    /** Where one is written until it is whole. */
+    private const val ARRIVING = "photo_arriving"
+    private const val STALE_MS = 60 * 60_000L
+    private const val TAG = "MediaCache"
+
+    /** One at a time: two photos opened large at once is what a phone has no memory for. */
+    private val fullGate = Semaphore(1)
+    private val arriving = mutableMapOf<String, Deferred<File?>>()
+
+    /**
+     * The photo itself rather than the preview a bubble shows, the right way up.
+     *
+     * Not kept here, in the bubbles' cache or in any other: one of these is the size of
+     * ten previews. It belongs to whoever asked, and goes when they let go of it. The file
+     * it is read from stays on the phone, so opening the photo again costs no data.
+     *
+     * Null when it cannot be had, or there is no memory for more than the preview. That is
+     * then what there is to look at.
+     */
+    suspend fun loadFull(token: String?, messageId: String): ImageBitmap? {
+        if (token.isNullOrBlank() || messageId.isBlank()) return null
+        val file = original(token, messageId) ?: return null
+        return withContext(Dispatchers.IO) { fullGate.withPermit { decodeFull(file) } }
+    }
+
+    /** The edges to try, largest first. A small heap is not asked for the largest. */
+    internal fun fullEdges(heapBytes: Long): List<Int> =
+        if (heapBytes < SMALL_HEAP) listOf(LESS_EDGE) else listOf(FULL_EDGE, LESS_EDGE)
+
+    /** How much smaller to read it: never under [edge], and less than twice over it. */
+    internal fun fullSample(width: Int, height: Int, edge: Int): Int =
+        PreviewBitmap.sampleSize(width, height, edge)
+
+    private fun decodeFull(file: File): ImageBitmap? {
+        for (edge in fullEdges(Runtime.getRuntime().maxMemory())) {
+            try {
+                return decodeFull(file, edge)
+            } catch (e: OutOfMemoryError) {
+                Log.w(TAG, "No memory for a photo at $edge")
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not open a photo", e)
+                return null
+            }
+        }
+        return null
+    }
+
+    private fun decodeFull(file: File, edge: Int): ImageBitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.path, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val turn = turnOf(bounds.outMimeType) { file.inputStream() }
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = fullSample(bounds.outWidth, bounds.outHeight, edge)
+        }
+        val decoded = BitmapFactory.decodeFile(file.path, options) ?: return null
+
+        val upright = decoded.turned(turn, edge)
+        if (turn != MediaPreparer.Turn.NONE && upright === decoded) {
+            // There was no memory to turn it. On its side is worse than the preview,
+            // which is not, so a smaller one is tried.
+            decoded.recycle()
+            throw OutOfMemoryError("turning a photo")
+        }
+        val (width, height) = PreviewBitmap.size(upright.width, upright.height, edge)
+        val photo = if (width == upright.width && height == upright.height) upright
+        else try {
+            Bitmap.createScaledBitmap(upright, width, height, true)
+        } finally {
+            upright.recycle()
+        }
+        // It is mostly drawn at under half its size, where fine print would shimmer.
+        photo.setHasMipMap(true)
+        photo.prepareToDraw()
+        return photo.asImageBitmap()
+    }
+
+    /**
+     * The file that was sent: from this phone if it is here, and otherwise fetched.
+     *
+     * What [load] keeps on disk is no use for this. It is the preview, for any message
+     * that has one.
+     *
+     * Fetched on this object's own scope. Closing the photo does not throw away what has
+     * come down, and opening it again waits for the same one.
+     */
+    private suspend fun original(token: String, messageId: String): File? {
+        val dir = cacheDir ?: return null
+        val job = synchronized(arriving) {
+            arriving[messageId] ?: scope.async {
+                try {
+                    runCatching { findOriginal(dir, token, messageId) }.getOrNull()
+                } finally {
+                    synchronized(arriving) { arriving -= messageId }
+                }
+            }.also { arriving[messageId] = it }
+        }
+        return job.await()
+    }
+
+    private suspend fun findOriginal(dir: File, token: String, messageId: String): File? {
+        val safe = messageId.filter { it.isLetterOrDigit() || it == '_' || it == '-' }
+        if (safe.isEmpty()) return null
+        val kept = File(dir, ORIGINAL + safe)
+        if (kept.exists() || MediaFiles.sent(dir, messageId) != null) {
+            // Through there even so: it waits for a Save that is still writing this file.
+            return MediaFiles.cached(dir, token, messageId, ORIGINAL)?.also {
+                // Its age says when it was last looked at, which decides who goes first.
+                if (it == kept) kept.setLastModified(System.currentTimeMillis())
+            }
+        }
+        // Somewhere else until it is whole. One cut short by the app being killed would
+        // otherwise be taken for the photo from then on.
+        val part = File(dir, ARRIVING).apply { mkdirs() }
+        File(part, ORIGINAL + safe).delete()
+        val got = MediaFiles.cached(part, token, messageId, ORIGINAL) ?: return null
+        // An upload's own file, which is not this one's to move.
+        if (got.parentFile != part) return got
+        if (!got.renameTo(kept)) return got
+        trimOriginals(dir, kept)
+        return kept
+    }
+
+    private fun originals(dir: File): List<File> =
+        dir.listFiles { f -> f.isFile && f.name.startsWith(ORIGINAL) }.orEmpty().toList()
+
+    /** Keeps them under [ORIGINAL_BYTES], oldest first, but never [newest]. */
+    private fun trimOriginals(dir: File, newest: File) {
+        val files = originals(dir).sortedBy { it.lastModified() }
+        var total = files.sumOf { it.length() }
+        for (f in files) {
+            if (total <= ORIGINAL_BYTES) break
+            if (f == newest) continue
+            total -= f.length()
+            f.delete()
+        }
+        val before = System.currentTimeMillis() - STALE_MS
+        File(dir, ARRIVING).listFiles()?.forEach { if (it.lastModified() < before) it.delete() }
+    }
+
+    /** Whether this is only the blurred stand-in, and not yet something to look at. */
+    fun isTiny(picture: ImageBitmap): Boolean = maxOf(picture.width, picture.height) <= TINY_PX
 
     private fun rememberTiny(messageId: String, source: Bitmap) {
         if (tiny.get(messageId) != null) return

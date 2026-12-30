@@ -426,6 +426,21 @@ object IqIcons {
         }
     }
 
+    /** Muted: [Speaker], hollow, with the family's slash across it. */
+    val SpeakerOff = icon("SpeakerOff") {
+        line {
+            moveTo(15.4f, 5.4f)
+            verticalLineTo(18.6f)
+            lineTo(9.6f, 15.2f)
+            horizontalLineTo(6.4f)
+            verticalLineTo(8.8f)
+            horizontalLineTo(9.6f)
+            close()
+            moveTo(4.2f, 3.4f)
+            lineTo(20.2f, 20.6f)
+        }
+    }
+
     val FlipCamera = icon("FlipCamera") {
         line {
             roundRect(2.9f, 6.6f, 21.1f, 20.2f, 3.8f)
@@ -812,6 +827,122 @@ object IqIcons {
             lineTo(7.4f, 19.8f)
             close()
             moveTo(14.4f, 6.4f); lineTo(17.6f, 9.6f)
+        }
+    }
+
+    /** Scissors, open to the right: a video being cut to length. */
+    val Trim = icon("Trim") {
+        line {
+            ellipse(6f, 6.4f, 2.6f, 2.6f)
+            ellipse(6f, 17.6f, 2.6f, 2.6f)
+            moveTo(8.1f, 8f); lineTo(20f, 18f)
+            moveTo(8.1f, 16f); lineTo(20f, 6f)
+        }
+    }
+
+    /* -- photo editor ------------------------------------------------------ */
+
+    val Undo = icon("Undo") {
+        line {
+            moveTo(8.4f, 4.6f); lineTo(4f, 9f); lineTo(8.4f, 13.4f)
+            moveTo(4f, 9f)
+            horizontalLineTo(14.6f)
+            arcToRelative(5f, 5f, 0f, false, true, 0f, 10f)
+            horizontalLineTo(9f)
+        }
+    }
+
+    val Redo = icon("Redo") {
+        line {
+            moveTo(15.6f, 4.6f); lineTo(20f, 9f); lineTo(15.6f, 13.4f)
+            moveTo(20f, 9f)
+            horizontalLineTo(9.4f)
+            arcToRelative(5f, 5f, 0f, false, false, 0f, 10f)
+            horizontalLineTo(15f)
+        }
+    }
+
+    /** Two corners laid over each other. */
+    val Crop = icon("Crop") {
+        line {
+            moveTo(7f, 2.8f)
+            verticalLineTo(15.4f)
+            arcToRelative(1.6f, 1.6f, 0f, false, false, 1.6f, 1.6f)
+            horizontalLineTo(21.2f)
+            moveTo(2.8f, 7f)
+            horizontalLineTo(15.4f)
+            arcToRelative(1.6f, 1.6f, 0f, false, true, 1.6f, 1.6f)
+            verticalLineTo(21.2f)
+        }
+    }
+
+    /** A page, and the way it is about to be turned. */
+    val RotateRight = icon("RotateRight") {
+        line {
+            roundRect(3.4f, 10.2f, 14f, 20.8f, 2.4f)
+            moveTo(10.4f, 4.6f)
+            horizontalLineTo(14.6f)
+            arcToRelative(5f, 5f, 0f, false, true, 5f, 5f)
+            verticalLineTo(13.4f)
+            moveTo(16.8f, 10.8f); lineTo(19.6f, 13.6f); lineTo(22.4f, 10.8f)
+        }
+    }
+
+    /** A chequered patch: what the blur brush leaves. */
+    val Mosaic = icon("Mosaic") {
+        line { roundRect(3.4f, 3.4f, 20.6f, 20.6f, 4f) }
+        fill {
+            roundRect(6.6f, 6.6f, 10.2f, 10.2f, 0.8f)
+            roundRect(13.8f, 6.6f, 17.4f, 10.2f, 0.8f)
+            roundRect(10.2f, 10.2f, 13.8f, 13.8f, 0.8f)
+            roundRect(6.6f, 13.8f, 10.2f, 17.4f, 0.8f)
+            roundRect(13.8f, 13.8f, 17.4f, 17.4f, 0.8f)
+        }
+    }
+
+    val Letters = icon("Letters") {
+        line(2.4f) {
+            moveTo(5.2f, 8f); verticalLineTo(5.2f); horizontalLineTo(18.8f); verticalLineTo(8f)
+            moveTo(12f, 5.2f); verticalLineTo(18.8f)
+            moveTo(9.4f, 18.8f); horizontalLineTo(14.6f)
+        }
+    }
+
+    /** A square with its corner turned up. */
+    val Sticker = icon("Sticker") {
+        line {
+            moveTo(20.4f, 12.8f)
+            verticalLineTo(7.8f)
+            arcToRelative(4.2f, 4.2f, 0f, false, false, -4.2f, -4.2f)
+            horizontalLineTo(7.8f)
+            arcToRelative(4.2f, 4.2f, 0f, false, false, -4.2f, 4.2f)
+            verticalLineTo(16.2f)
+            arcToRelative(4.2f, 4.2f, 0f, false, false, 4.2f, 4.2f)
+            horizontalLineTo(12.8f)
+            lineTo(20.4f, 12.8f)
+            horizontalLineTo(16f)
+            arcToRelative(3.2f, 3.2f, 0f, false, false, -3.2f, 3.2f)
+            verticalLineTo(20.4f)
+        }
+    }
+
+    val MarkArrow = icon("MarkArrow") {
+        line(2.4f) {
+            moveTo(5f, 19f); lineTo(19f, 5f)
+            moveTo(9.6f, 5f); horizontalLineTo(19f); verticalLineTo(14.4f)
+        }
+    }
+
+    val MarkOval = icon("MarkOval") { line(2.4f) { circle(12f, 12f, 8.2f) } }
+
+    val MarkBox = icon("MarkBox") { line(2.4f) { roundRect(4f, 5f, 20f, 19f, 2f) } }
+
+    val MarkPen = icon("MarkPen") {
+        line(2.4f) {
+            moveTo(3.6f, 15f)
+            curveTo(6f, 5f, 10f, 5f, 10.6f, 10.4f)
+            curveTo(11.2f, 16f, 13f, 20f, 15.6f, 14.6f)
+            curveTo(17f, 11.6f, 18.4f, 10.4f, 20.4f, 11f)
         }
     }
 

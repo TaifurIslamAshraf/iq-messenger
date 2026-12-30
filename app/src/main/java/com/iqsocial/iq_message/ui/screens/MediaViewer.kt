@@ -73,6 +73,8 @@ import com.iqsocial.iq_message.data.auth.SessionStore
 import com.iqsocial.iq_message.data.media.GallerySaver
 import com.iqsocial.iq_message.data.media.MediaCache
 import com.iqsocial.iq_message.data.media.MediaFiles
+import com.iqsocial.iq_message.data.media.UploadQueue
+import com.iqsocial.iq_message.data.media.mediaItem
 import com.iqsocial.iq_message.data.reels.ReelCache
 import com.iqsocial.iq_message.ui.icons.IqIcons
 import com.iqsocial.iq_message.ui.theme.IqTheme
@@ -244,6 +246,9 @@ private fun ViewerButton(icon: ImageVector, label: String, onClick: () -> Unit) 
  *
  * Panning is bounded to the picture. Without it a zoomed photo can be flung off the
  * screen and left there, with nothing to say which direction it went.
+ *
+ * It opens on the preview the bubble was drawing, and the photo itself takes its place
+ * when it has been read. That one is held here and nowhere else, so it goes with this.
  */
 @Composable
 private fun PhotoStage(
@@ -253,11 +258,22 @@ private fun PhotoStage(
 ) {
     val context = LocalContext.current
     val token = remember { SessionStore(context).token }
-    var full by remember(messageId) { mutableStateOf(MediaCache.peek(messageId)) }
+    var preview by remember(messageId) {
+        mutableStateOf(MediaCache.peek(messageId) ?: placeholder)
+    }
+    var full by remember(messageId) { mutableStateOf<ImageBitmap?>(null) }
+    var loading by remember(messageId) { mutableStateOf(true) }
 
-    // The full file, not the thumbnail the bubble settled for.
     LaunchedEffect(messageId, token) {
-        full = MediaCache.load(token, messageId, thumbnailOnly = false) ?: full
+        // Only when there is nothing fit to look at meanwhile: it is far the smaller of
+        // the two, and so the first to come.
+        val small = if (preview?.let { !MediaCache.isTiny(it) } == true) null else launch {
+            MediaCache.load(token, messageId)?.let { preview = it }
+        }
+        // The full file, not the thumbnail the bubble settled for.
+        full = MediaCache.loadFull(token, messageId)
+        small?.join()
+        loading = false
     }
 
     var scale by remember { mutableFloatStateOf(1f) }
@@ -274,7 +290,7 @@ private fun PhotoStage(
         offsetY = offsetY.coerceIn(-slackY, slackY)
     }
 
-    val shown = full ?: placeholder
+    val shown = full ?: preview
 
     Box(
         Modifier
@@ -327,8 +343,14 @@ private fun PhotoStage(
                     }
             )
         }
-        if (full == null) {
+        if (loading && (shown == null || MediaCache.isTiny(shown))) {
             CircularProgressIndicator(color = Color.White.copy(alpha = 0.8f))
+        } else if (shown == null) {
+            Text(
+                "Could not open that photo.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = Color.White.copy(alpha = 0.8f)
+            )
         }
     }
 }
@@ -345,8 +367,9 @@ private fun PhotoStage(
  *
  * Read through [ReelCache], keyed by message rather than by link: the signed link is
  * different every time it is asked for, and keyed by that the cache would never hit.
- * A video watched once plays again from disk. A copy already on the phone from Save
- * is played from the file instead.
+ * A video watched once plays again from disk. A copy already on the phone - from Save,
+ * or because it was sent from here, or is still being sent - is played from the file
+ * instead.
  *
  * The signed link expires. If playback fails, the link is asked for once more and
  * the video carries on from where it stopped; only a second failure is shown.
@@ -378,10 +401,16 @@ private fun VideoStage(messageId: String, placeholder: ImageBitmap?) {
 
     fun open(at: Long) {
         scope.launch {
-            val local = MediaFiles.existing(context.cacheDir, messageId, "video_")
+            // One that is still to be cut is played as it will be sent, and no more of it.
+            val sending = UploadQueue.playable(messageId)
+            // Nor heard, when it is going without its sound.
+            player.volume = if (sending?.muted == true) 0f else 1f
+            val local = sending?.let { it.trim.mediaItem(it.uri) }
+                ?: MediaFiles.existing(context.cacheDir, messageId, "video_")
+                    ?.let { MediaItem.fromUri(Uri.fromFile(it)) }
             val source = if (local != null) {
                 DefaultMediaSourceFactory(DefaultDataSource.Factory(context))
-                    .createMediaSource(MediaItem.fromUri(Uri.fromFile(local)))
+                    .createMediaSource(local)
             } else {
                 val stream = token?.let { MediaFiles.stream(it, messageId) }
                 if (stream == null) {

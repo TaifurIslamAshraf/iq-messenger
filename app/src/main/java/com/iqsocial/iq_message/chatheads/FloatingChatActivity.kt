@@ -80,7 +80,7 @@ import com.iqsocial.iq_message.IqApp
 import com.iqsocial.iq_message.MainActivity
 import com.iqsocial.iq_message.R
 import com.iqsocial.iq_message.data.AppStart
-import com.iqsocial.iq_message.data.call.CallCenter
+import com.iqsocial.iq_message.data.call.CallGate
 import com.iqsocial.iq_message.data.chat.ChatRepository
 import com.iqsocial.iq_message.data.chat.KnownPeople
 import com.iqsocial.iq_message.data.media.RemoteImage
@@ -211,7 +211,7 @@ class FloatingChatActivity : ComponentActivity() {
      * the app is brought forward, whose own effect opens the call screen.
      */
     private fun handOverForCall(peerId: String, type: CallType) {
-        runCatching { CallCenter.start(applicationContext, peerId, type) }
+        runCatching { CallGate.start(applicationContext, peerId, type) }
         openApp()
     }
 

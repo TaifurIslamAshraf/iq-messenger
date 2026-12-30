@@ -73,6 +73,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -86,6 +87,7 @@ import com.iqsocial.iq_message.data.profile.SettingsRepository
 import com.iqsocial.iq_message.data.call.CallCenter
 import com.iqsocial.iq_message.data.call.CallAudio
 import com.iqsocial.iq_message.data.call.CallEngine
+import com.iqsocial.iq_message.data.call.CallWindow
 import com.iqsocial.iq_message.data.profile.MeRepository
 import com.iqsocial.iq_message.ui.components.CallVideo
 import com.iqsocial.iq_message.ui.components.HumpedBarShape
@@ -164,9 +166,18 @@ fun VideoCallScreen(
         }
     }
 
+    /**
+     * Drawn into the floating window. This screen stays up there rather than giving
+     * way to another, so the picture is the same view before, during and after: a
+     * new one has a drawing surface to make and a frame to wait for, and was blank
+     * until it had both.
+     */
+    val pip = CallWindow.inPip
+
     // A video call is watched without being touched, so the idle timeout has no
-    // idea anyone is there and dims the screen mid-conversation.
-    KeepScreenOn()
+    // idea anyone is there and dims the screen mid-conversation. Not in the floating
+    // window, where the phone is being used for something else.
+    if (!pip) KeepScreenOn()
 
     BoxWithConstraints(
         Modifier
@@ -217,10 +228,19 @@ fun VideoCallScreen(
         var ringOn by remember { mutableStateOf(false) }
         // A light for a camera that is off lights nobody; it goes off with it.
         LaunchedEffect(cameraOn) { if (!cameraOn) ringOn = false }
-        val lightOffered = cameraOn && (dark || ringOn)
-        FullBrightness(active = ringOn)
+        // Once in a call: until it is used, sent away, or has been up long enough.
+        val prompted = cameraOn && dark && !ringOn && call != null &&
+            RingLight.dismissedFor != call.id
+        val lightOffered = cameraOn && (prompted || ringOn)
+        LaunchedEffect(call?.id, prompted && chrome && !pip) {
+            if (!prompted || !chrome || pip) return@LaunchedEffect
+            delay(RingLight.PROMPT_MS)
+            RingLight.dismissPrompt(call?.id)
+        }
+        LaunchedEffect(ringOn) { if (ringOn) RingLight.dismissPrompt(call?.id) }
+        FullBrightness(active = ringOn && !pip)
         // The picture brightened by however dark the room is, with the camera on.
-        AutoLowLightLift(active = cameraOn, ringOn = ringOn)
+        AutoLowLightLift(active = cameraOn, ringOn = ringOn && !pip)
 
         // The light is for your own face, so turning it on puts your own camera
         // in the clear middle of it, where you can see what the light is doing.
@@ -245,14 +265,22 @@ fun VideoCallScreen(
         Box(
             Modifier
                 .fillMaxSize()
-                .background(avatarBrush(person.seed))
+                .background(if (pip) SolidColor(Color.Black) else avatarBrush(person.seed))
                 // The tap that puts the controls away. It sits on the picture
                 // rather than on the whole screen, so a tap meant for a button is
                 // taken by the button and never reaches here.
                 .pointerInput(Unit) { detectTapGestures { chrome = !chrome } }
         ) {
             val feeds = CallEngine.remoteFeeds
-            if (CallEngine.screenSharing) {
+            // In the floating window whichever view is already up goes on being it,
+            // and only the track in it changes: theirs, or your own until there is one.
+            val floated = if (pip) {
+                CallEngine.remoteVideo ?: CallEngine.localVideo?.takeIf { cameraOn }
+            } else null
+            if (pip && (CallEngine.screenSharing || floated == null || feeds.size > 1)) {
+                // No single picture to carry over: sharing, a grid, or no camera.
+                CallPipScreen()
+            } else if (CallEngine.screenSharing) {
                 // Sharing: nobody's camera, as on Messenger - theirs is put away
                 // along with this one, and their face stands in the middle so the
                 // screen still says who the call is with.
@@ -265,9 +293,9 @@ fun VideoCallScreen(
                 // Swapped: your own camera fills the screen, mirrored only on the front lens.
                 key(CallEngine.selfViewEpoch) {
                     CallVideo(
-                        track = CallEngine.localVideo,
+                        track = floated ?: CallEngine.localVideo,
                         modifier = Modifier.fillMaxSize(),
-                        mirror = CallEngine.frontCamera
+                        mirror = CallEngine.frontCamera && !pip
                     )
                 }
             } else if (feeds.size > 1) {
@@ -307,14 +335,14 @@ fun VideoCallScreen(
                 // A shared screen is shown whole: cropped to fill, its edges -
                 // where a phone keeps its status bar and its buttons - are lost.
                 CallVideo(
-                    track = CallEngine.remoteVideo,
+                    track = floated ?: CallEngine.remoteVideo,
                     modifier = Modifier.fillMaxSize(),
                     fill = feeds.firstOrNull()?.screen != true
                 )
             }
             // The scrim goes over whichever of the two is showing, so the controls
             // and the name stay readable against a bright picture.
-            Box(
+            if (!pip) Box(
                 Modifier
                     .fillMaxSize()
                     .background(
@@ -326,6 +354,10 @@ fun VideoCallScreen(
                     )
             )
         }
+
+        // The floating window is the picture and nothing else: it passes no touch to
+        // what is drawn in it, so a control there is a picture of a control.
+        if (pip) return@BoxWithConstraints
 
         // Over the picture and under everything else: the white has a hole in the
         // middle for the call, and your own preview and the controls stay on top.
@@ -536,6 +568,7 @@ fun VideoCallScreen(
             RingLightControl(
                 on = ringOn,
                 onToggle = { ringOn = it },
+                onDismiss = { RingLight.dismissPrompt(call?.id) },
                 modifier = Modifier.onSizeChanged { lightTall = it.height }
             )
         }

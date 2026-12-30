@@ -54,6 +54,11 @@ object RingingNotification {
 
         val app = context.applicationContext
         val name = call.peer?.fullname?.takeIf { it.isNotBlank() } ?: "Unknown"
+        // The server's own deadline, so the notice and the call agree about when it
+        // stops being a call; a minute when there is none, which is longer than any
+        // ring and short enough not to be a leftover.
+        val now = System.currentTimeMillis()
+        val until = call.ringExpiresAt.takeIf { it > now } ?: (now + DEFAULT_RING_MS)
         val caller = Person.Builder()
             .setName(name)
             .setKey(call.peer?.uid.orEmpty())
@@ -76,7 +81,7 @@ object RingingNotification {
                 NotificationCompat.CallStyle.forIncomingCall(
                     caller,
                     action(app, NotificationActions.ACTION_DECLINE, call.id),
-                    answer(app, call.id)
+                    answer(app, call.copy(ringExpiresAt = until))
                 )
             )
             .setCategory(NotificationCompat.CATEGORY_CALL)
@@ -94,14 +99,7 @@ object RingingNotification {
             // on the lock screen for ever: ongoing, so it could not be swiped away,
             // for a call that had been over for hours, with an Answer button that
             // answered nothing. The system removing it on time needs nobody alive.
-            //
-            // The server's own deadline, so the notice and the call agree about when
-            // it stops being a call; a minute when there is none, which is longer
-            // than any ring and short enough not to be a leftover.
-            .setTimeoutAfter(
-                (call.ringExpiresAt - System.currentTimeMillis())
-                    .takeIf { it > 0L } ?: DEFAULT_RING_MS
-            )
+            .setTimeoutAfter(until - now)
             .build()
 
         // Asked before posting rather than only caught afterwards. The catch stays -
@@ -159,13 +157,17 @@ object RingingNotification {
      * press answers at once and lands on the call screen, while a press anywhere
      * else on the notification still opens the ringing screen through
      * [answerScreen].
+     *
+     * It carries the whole call, not just its id. Nothing keeps the process alive
+     * behind a heads-up, and one killed while the phone rang takes the call with it:
+     * the press then starts a new process, which has only this to answer from.
      */
-    private fun answer(context: Context, callId: String): PendingIntent {
+    private fun answer(context: Context, call: ChatCall): PendingIntent {
         val open = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
             action = NotificationActions.ACTION_ANSWER
             putExtra(NotificationActions.EXTRA_ANSWER, true)
-            putExtra(NotificationActions.EXTRA_CALL, callId)
+            putExtra(NotificationActions.EXTRA_CALL, call.toJson().toString())
         }
         return PendingIntent.getActivity(
             context,

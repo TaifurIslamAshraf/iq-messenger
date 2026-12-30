@@ -43,6 +43,7 @@ import com.iqsocial.iq_message.data.push.InviteAlerts
 import com.iqsocial.iq_message.data.push.IqMessagingService
 import com.iqsocial.iq_message.data.push.NotificationActions
 import com.iqsocial.iq_message.ui.theme.IQMessageTheme
+import com.iqsocial.iq_message.data.remote.ChatCall
 import com.iqsocial.iq_message.data.remote.string
 class MainActivity : ComponentActivity() {
 
@@ -84,7 +85,9 @@ class MainActivity : ComponentActivity() {
         opened.value = conversationOf(intent)
         openCall.value = intent?.getBooleanExtra(EXTRA_OPEN_CALL, false) == true
         openRequests.value = isInvite(intent)
-        answerIfAsked(intent)
+        // Only a launch that is new. A rebuilt activity is handed the intent it was
+        // first started with, Answer and all; a fresh press comes by [onNewIntent].
+        if (savedInstanceState == null) answerIfAsked(intent)
         // Transparent bars; each screen sets its own icon contrast via SystemBarIcons.
         val transparent = android.graphics.Color.TRANSPARENT
         enableEdgeToEdge(
@@ -148,6 +151,16 @@ class MainActivity : ComponentActivity() {
             .onFailure { Log.w(TAG, "Could not watch for screenshots", it) }
     }
 
+    /**
+     * Back in front, so no permission dialog is over this any more. Its answer clears
+     * this too; here for one whose answer has nobody left to receive it, as when the
+     * call ended behind the dialog.
+     */
+    override fun onResume() {
+        super.onResume()
+        CallWindow.askingPermission = false
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -172,6 +185,8 @@ class MainActivity : ComponentActivity() {
      */
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
+        // The call's own permission dialog opening, not the person leaving.
+        if (CallWindow.askingPermission) return
         if (CallWindow.callOnScreen || CallWindow.callRunning) enterCallPip()
     }
 
@@ -218,7 +233,11 @@ class MainActivity : ComponentActivity() {
     private fun answerIfAsked(intent: Intent?) {
         if (intent?.getBooleanExtra(NotificationActions.EXTRA_ANSWER, false) != true) return
         intent.removeExtra(NotificationActions.EXTRA_ANSWER)
-        CallCenter.accept(applicationContext)
+        // Reopened from Recents, which replays the old intent: nobody pressed Answer.
+        if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        val pressed = ChatCall.parse(intent.getStringExtra(NotificationActions.EXTRA_CALL))
+        Log.d(CallCenter.NOTIF_TAG, "heads_up_accept_tap id=${pressed?.id} held=${CallCenter.call?.id}")
+        CallCenter.accept(applicationContext, pressed)
     }
 
     /** A chat request's notification, drawn by Android or by [InviteAlerts]: open the Requests box. */

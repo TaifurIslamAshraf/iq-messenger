@@ -42,6 +42,10 @@ object MediaFiles {
         val safe = messageId.filter { it.isLetterOrDigit() || it == '_' || it == '-' }
         if (safe.isEmpty() || token.isBlank()) return@withContext null
 
+        // Sent from this phone: the file is here already.
+        (UploadQueue.localFile(messageId) ?: sent(cacheDir, messageId))
+            ?.let { return@withContext it }
+
         val target = File(cacheDir, "$suffix$safe")
         // One download per file at a time. The viewer fetching a video and Save asked
         // for the same video would otherwise both write into this one file, and the
@@ -57,8 +61,58 @@ object MediaFiles {
 
     private val locks = ConcurrentHashMap<String, Mutex>()
 
-    /** The already-downloaded file for [messageId], if there is a whole one. */
+    /**
+     * What this phone sent, kept under the message's own id.
+     *
+     * The bytes that went up are the very ones the server would send back, so playing
+     * your own video never has to fetch it. In the cache, because they can be fetched:
+     * Android may empty it for room, and then they are.
+     */
+    fun sent(cacheDir: File, messageId: String): File? {
+        val safe = messageId.filter { it.isLetterOrDigit() || it == '_' || it == '-' }
+        if (safe.isEmpty()) return null
+        return File(File(cacheDir, SENT_DIR), safe).takeIf { it.exists() && it.length() > 0 }
+    }
+
+    /** Takes [file] over as what [messageId] was sent as. Null when it could not. */
+    fun keepSent(cacheDir: File, messageId: String, file: File): File? = runCatching {
+        val safe = messageId.filter { it.isLetterOrDigit() || it == '_' || it == '-' }
+        if (safe.isEmpty() || !file.exists()) return null
+        val dir = File(cacheDir, SENT_DIR).apply { mkdirs() }
+        val target = File(dir, safe)
+        if (!file.renameTo(target)) {
+            runCatching { file.copyTo(target, overwrite = true) }.onFailure { target.delete() }.getOrThrow()
+            file.delete()
+        }
+        // Its age here is what decides who goes first, not when it was recorded.
+        target.setLastModified(System.currentTimeMillis())
+        trimSent(dir, target)
+        target
+    }.getOrNull()
+
+    /** Keeps the folder under [SENT_BYTES], oldest first, but never [newest]. */
+    private fun trimSent(dir: File, newest: File) {
+        val files = dir.listFiles()?.sortedBy { it.lastModified() } ?: return
+        var total = files.sumOf { it.length() }
+        for (f in files) {
+            if (total <= SENT_BYTES) break
+            if (f == newest) continue
+            total -= f.length()
+            f.delete()
+        }
+    }
+
+    /** Signing out: these were sent by somebody who is no longer here. */
+    fun clearSent(cacheDir: File) {
+        runCatching { File(cacheDir, SENT_DIR).deleteRecursively() }
+    }
+
+    private const val SENT_DIR = "sent_media"
+    private const val SENT_BYTES = 512L * 1024 * 1024
+
+    /** The file for [messageId] if there is a whole one here, sent or downloaded. */
     fun existing(cacheDir: File, messageId: String, suffix: String): File? {
+        sent(cacheDir, messageId)?.let { return it }
         val safe = messageId.filter { it.isLetterOrDigit() || it == '_' || it == '-' }
         if (safe.isEmpty()) return null
         val file = File(cacheDir, "$suffix$safe")

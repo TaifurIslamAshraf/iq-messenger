@@ -76,9 +76,10 @@ object CameraLook {
 
     /**
      * The most the room's light may lift the picture. Lifting a dark picture
-     * further only lifts its grain: past this, the ring light is the answer.
+     * further only lifts its grain: past this, the ring light is the answer. Was
+     * 0.24, which left faces dimmer than they needed to be.
      */
-    const val MAX_AUTO_LIFT = 0.24f
+    const val MAX_AUTO_LIFT = 0.34f
 
     /** True when there is nothing to do, which is the fast path through the filter. */
     val off: Boolean get() = brightnessNow <= 0.01f && smoothNow <= 0.01f

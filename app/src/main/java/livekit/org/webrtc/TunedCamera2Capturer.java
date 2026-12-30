@@ -32,7 +32,7 @@ import java.util.WeakHashMap;
  * - **15-30 fps**, not a fixed 30: in good light it still runs at 30, in a dim room
  *   it slows to let in up to twice the light per frame.
  * - **Face priority**: exposure is measured on the face, not the background.
- * - **0 to +0.3 EV**, by how dark the room is - nothing in good light. More than
+ * - **0 to +0.5 EV**, by how dark the room is - nothing in good light. More than
  *   that was gain, not light: the shutter is already as long as 15 fps allows, so
  *   the camera met a bigger EV ask by turning up ISO, and the face came out grainy.
  *   None at all under Low Light Boost, which brightens by itself.
@@ -52,8 +52,11 @@ public class TunedCamera2Capturer extends Camera2Capturer {
 
     private static final String TAG = "TunedCamera";
 
-    /** Exposure lift at full darkness, in stops; none in good light. */
-    private static final double EV_DARK_MAX = 0.3;
+    /**
+     * Exposure lift at full darkness, in stops; none in good light. Was 0.3, which
+     * rounded down to nothing on a camera that moves in thirds or halves of a stop.
+     */
+    private static final double EV_DARK_MAX = 0.5;
 
     /** How far the darkness has to move before the camera is asked again. */
     private static final float LOW_LIGHT_STEP = 0.25f;

@@ -1,66 +1,154 @@
 package com.iqsocial.iq_message.ui.components
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.pm.PackageManager
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.withResumed
 import com.iqsocial.iq_message.data.call.CallCenter
 import com.iqsocial.iq_message.data.call.CallEngine
+import com.iqsocial.iq_message.data.call.CallGate
+import com.iqsocial.iq_message.data.call.CallWindow
 import com.iqsocial.iq_message.data.remote.CallType
+import kotlinx.coroutines.delay
 
 /**
- * Asks for what a call actually needs, at the moment it needs it.
+ * Asks for what a call needs before it is placed or answered - see [CallGate].
  *
- * Not at launch, and not all at once: the microphone is asked for when a call starts,
- * the camera only when that call has a picture, and Bluetooth only to find a headset.
- * Someone who never makes a video call is never asked about their camera.
+ * Not at launch: the microphone is asked for when a call is wanted, and the camera only
+ * when that call has a picture. Someone who never makes a video call is never asked
+ * about their camera. The call goes ahead by itself the moment both are allowed.
+ */
+@Composable
+fun CallGateHost() {
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val want = CallGate.want
+
+    val ask = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        CallWindow.askingPermission = false
+        val refused = CallGate.answered(context)
+        if (refused.isNotEmpty()) sayRefused(context, refused)
+    }
+
+    LaunchedEffect(want) {
+        if (want == null) return@LaunchedEffect
+        // Only from in front: a call placed from a bubble gets here while the app is
+        // still coming forward.
+        lifecycle.withResumed {
+            if (CallGate.stale(want)) {
+                CallGate.drop()
+                return@withResumed
+            }
+            ask.launchForCall(CallGate.missing(context, want.type))
+        }
+    }
+}
+
+/**
+ * Asks during a call for whatever it is still without.
  *
- * **Refusing is handled rather than prevented.** A call with no microphone permission
- * still connects and is simply silent from this end - which is recoverable by granting
- * it - where refusing to connect at all would not be. The same for the camera: a video
- * call without one is a voice call, and that is a better answer than an error.
+ * [CallGateHost] has normally seen to it first. What reaches here is a call answered
+ * from its notification or on a locked phone, which is answered at once rather than kept
+ * waiting on a dialog: it connects silent, and [CallEngine.permissionGranted] turns the
+ * microphone and camera on when they are allowed. Bluetooth is only asked for here,
+ * since a call does not need it - only a headset does.
  */
 @Composable
 fun CallPermissions() {
     val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     val call = CallCenter.call
     val video = call?.type == CallType.VIDEO
+    val ringing = CallCenter.ringingHere
 
     val ask = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { granted ->
-        // The engine joined the room without waiting. Now that the answer is in,
-        // whatever was refused at connect time can be turned on.
-        if (granted[Manifest.permission.RECORD_AUDIO] == true && !CallEngine.micOn) {
-            CallEngine.toggleMic()
+        CallWindow.askingPermission = false
+        val camera = granted[Manifest.permission.CAMERA] == true
+        if (granted[Manifest.permission.RECORD_AUDIO] == true || camera) {
+            CallEngine.permissionGranted(context, camera = camera)
         }
-        if (video && granted[Manifest.permission.CAMERA] == true && !CallEngine.cameraOn) {
-            CallEngine.toggleCamera()
+        // The other side cannot hear them, which nothing else on screen explains.
+        if (granted[Manifest.permission.RECORD_AUDIO] == false) {
+            sayRefused(context, setOf(Manifest.permission.RECORD_AUDIO))
         }
     }
 
     val wanted = remember(video) { needed(video) }
 
-    LaunchedEffect(call?.id, video) {
-        if (call == null) return@LaunchedEffect
-        val missing = wanted.filter {
-            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+    LaunchedEffect(call?.id, video, ringing) {
+        // Not over a call still ringing: Answer asks, if it has to.
+        if (call == null || ringing) return@LaunchedEffect
+        // Behind a lock screen there is nobody to read it.
+        while (CallGate.locked(context)) delay(LOCK_LOOK_MS)
+        lifecycle.withResumed {
+            val asked = if (CallGate.askedFor == call.id) CallGate.needed(call.type) else emptySet()
+            ask.launchForCall(
+                wanted.filter {
+                    it !in asked && ContextCompat.checkSelfPermission(context, it) !=
+                        PackageManager.PERMISSION_GRANTED
+                }
+            )
         }
-        if (missing.isNotEmpty()) ask.launch(missing.toTypedArray())
+    }
+
+    // The microphone button, pressed without the permission.
+    val presses = CallEngine.micAsked
+    val before = remember { presses }
+    LaunchedEffect(presses) {
+        if (presses == before) return@LaunchedEffect
+        lifecycle.withResumed { ask.launchForCall(listOf(Manifest.permission.RECORD_AUDIO)) }
     }
 }
+
+/** Opens the dialog, saying so first: see [CallWindow.askingPermission]. */
+private fun ActivityResultLauncher<Array<String>>.launchForCall(permissions: Collection<String>) {
+    // One at a time. Android answers a second request by cancelling it.
+    if (permissions.isEmpty() || CallWindow.askingPermission) return
+    CallWindow.askingPermission = true
+    runCatching { launch(permissions.toTypedArray()) }
+        .onFailure { CallWindow.askingPermission = false }
+}
+
+private fun sayRefused(context: Context, missing: Set<String>) {
+    var at: Context? = context
+    while (at is ContextWrapper && at !is Activity) at = at.baseContext
+    val activity = at as? Activity
+    // After a refusal, Android offers to explain only while it would still ask again.
+    val blocked = activity != null && missing.any {
+        !ActivityCompat.shouldShowRequestPermissionRationale(activity, it)
+    }
+    Toast.makeText(
+        context.applicationContext,
+        CallGate.refusal(missing, blocked),
+        Toast.LENGTH_LONG
+    ).show()
+}
+
+/** How often a call answered on a locked phone looks whether it has been unlocked. */
+private const val LOCK_LOOK_MS = 500L
 
 /**
  * The camera button, with the permission asked for at the tap.
  *
- * [CallPermissions] asks for the camera when the call is a video call, and that was
+ * The camera was only ever asked for when the call began as a video call, and that was
  * the whole of it - so a voice call that grew a picture never asked. The camera was
  * then turned on by `setCameraEnabled`, inside a `runCatching` that swallowed the
  * SecurityException: the button did nothing, said nothing, and stayed looking off,
@@ -80,6 +168,7 @@ fun rememberCameraToggle(): () -> Unit {
     val ask = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        CallWindow.askingPermission = false
         // Only on the way on. A refusal leaves the call as it was, which is a voice
         // call - and that is a better answer than an error.
         if (granted && !CallEngine.cameraOn) CallEngine.toggleCamera()
@@ -90,7 +179,13 @@ fun rememberCameraToggle(): () -> Unit {
         {
             val held = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
                 PackageManager.PERMISSION_GRANTED
-            if (held) CallEngine.toggleCamera() else ask.launch(Manifest.permission.CAMERA)
+            if (held) {
+                CallEngine.toggleCamera()
+            } else {
+                CallWindow.askingPermission = true
+                runCatching { ask.launch(Manifest.permission.CAMERA) }
+                    .onFailure { CallWindow.askingPermission = false }
+            }
         }
     }
 }
