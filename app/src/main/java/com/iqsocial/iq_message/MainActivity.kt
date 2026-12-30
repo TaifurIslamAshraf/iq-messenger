@@ -1,5 +1,6 @@
 package com.iqsocial.iq_message
 
+import android.annotation.SuppressLint
 import com.iqsocial.iq_message.data.ads.RewardedAds
 import android.app.Activity
 import android.app.PendingIntent
@@ -69,7 +70,13 @@ class MainActivity : ComponentActivity() {
     /** Whether the tap that brought us here was on a chat request's notification. */
     private val openRequests = mutableStateOf(false)
 
-    /** Play's update prompt: registered up front, as a result launcher has to be. */
+    /**
+     * Play's update prompt: registered up front, as a result launcher has to be.
+     *
+     * The lint check is about a bug in old FragmentActivity versions. This is a plain
+     * ComponentActivity; the old Fragment library only comes along with other libraries.
+     */
+    @SuppressLint("InvalidFragmentVersionForActivityResult")
     private val updatePrompt =
         registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) {
             AppUpdates.answered(it.resultCode)
