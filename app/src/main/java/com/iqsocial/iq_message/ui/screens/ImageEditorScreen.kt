@@ -227,6 +227,9 @@ class ImageEditorState {
     /** The words being written, and where they will go. */
     internal var typing by mutableStateOf<TextLayer?>(null)
 
+    /** Whether words are being written, which takes the whole screen. */
+    val writing by derivedStateOf { typing != null }
+
     internal fun pick(next: EditTool) {
         tool = if (tool == next) EditTool.None else next
         selected = null
@@ -903,8 +906,6 @@ private fun TextSheet(layer: TextLayer, state: ImageEditorState, onDone: (String
             .pointerInput(Unit) { detectTapGestures { onDone(value.text) } }
             .statusBarsPadding()
             .displayCutoutPadding()
-            .navigationBarsPadding()
-            .imePadding()
     ) {
         Row(
             Modifier.fillMaxWidth().height(topRow(d)).padding(horizontal = d.gapSm),
@@ -983,7 +984,18 @@ private fun TextSheet(layer: TextLayer, state: ImageEditorState, onDone: (String
             )
         }
 
-        Box(Modifier.padding(horizontal = d.gutterTight, vertical = d.gapSm)) {
+        // Stands on the keyboard, or on the phone's own bar while there is none.
+        Box(
+            Modifier
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = d.gutterTight, vertical = d.gapSm)
+                .clip(RoundedCornerShape(d.radiusLg))
+                .background(CallPanel)
+                // Between two colours is not the photo, where a tap is Done.
+                .pointerInput(Unit) { detectTapGestures { } }
+                .padding(horizontal = d.gapSm, vertical = d.gapXs)
+        ) {
             Colours(state.textColour, enabled = true) { state.textColour = it }
         }
     }

@@ -60,7 +60,9 @@ import com.iqsocial.iq_message.data.call.CallAudio
 import com.iqsocial.iq_message.data.profile.SettingsRepository
 import com.iqsocial.iq_message.data.call.CallCenter
 import com.iqsocial.iq_message.data.call.CallEngine
+import com.iqsocial.iq_message.data.call.CallNetworkStatus
 import com.iqsocial.iq_message.data.profile.MeRepository
+import com.iqsocial.iq_message.data.remote.CallStatus
 import com.iqsocial.iq_message.ui.components.Avatar
 import com.iqsocial.iq_message.ui.components.CircleIconButton
 import com.iqsocial.iq_message.ui.components.EdgeCutShape
@@ -106,9 +108,14 @@ fun AudioCallScreen(
         call,
         joined = CallEngine.connected,
         reconnecting = CallEngine.reconnecting,
-        poor = CallEngine.poorConnection,
+        // Between two people the pill below says which side is weak; this line could
+        // only say that somebody is.
+        poor = CallEngine.poorConnection && CallEngine.remoteFeeds.size > 1,
         peerLost = CallEngine.peerLost
     )
+
+    // There is a line at each end to speak of - see CallNetworkStatus.
+    val lineUp = CallEngine.connected && call?.status == CallStatus.ONGOING
 
     /**
      * Counted from when it was **answered**, not from when the screen opened.
@@ -203,6 +210,14 @@ fun AudioCallScreen(
                 // has no floating self-view to put you in instead. One caller's
                 // big face would say the call was with them alone.
                 GroupCallLine(seconds, standing, Modifier.padding(horizontal = d.gutter))
+                if (lineUp) {
+                    Spacer(Modifier.height(d.gapXs))
+                    LinePill(
+                        you = CallNetworkStatus.you,
+                        other = null,
+                        modifier = Modifier.align(Alignment.CenterHorizontally)
+                    )
+                }
                 val profile = MeRepository.profile
                 val me = remember(profile) {
                     Person(
@@ -225,7 +240,9 @@ fun AudioCallScreen(
             // the banner below. Split 1:2 as before, that room came out a little
             // short of a 300x250 on an ordinary phone, so the banner never showed.
             val callerRoom by animateFloatAsState(
-                targetValue = if (CallEngine.connected) 0.08f else 0.5f,
+                // Less over the caller once the line's pill is under them, so the
+                // banner has the room it had without it.
+                targetValue = if (lineUp) 0.03f else if (CallEngine.connected) 0.08f else 0.5f,
                 animationSpec = tween(450),
                 label = "callerRoom"
             )
@@ -281,7 +298,18 @@ fun AudioCallScreen(
                 }
             }
 
-            Spacer(Modifier.height(d.gapXl))
+            if (lineUp) {
+                Spacer(Modifier.height(d.gapSm))
+                LinePill(
+                    you = CallNetworkStatus.you,
+                    other = CallNetworkStatus.other.takeIf { call?.isGroup != true },
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(horizontal = d.gutter)
+                )
+            } else {
+                Spacer(Modifier.height(d.gapXl))
+            }
             // Hidden until it has an ad to show: its View button led nowhere.
             if (SPONSORED_CARD_SHOWN) SponsoredCard(Modifier.padding(horizontal = d.gutter))
 

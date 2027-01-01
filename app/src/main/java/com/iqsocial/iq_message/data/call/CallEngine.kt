@@ -89,6 +89,14 @@ object CallEngine {
     var lostPeers by mutableStateOf<Set<String>>(emptySet())
         private set
 
+    /** What the server last said of this phone's line. */
+    var localQuality by mutableStateOf(ConnectionQuality.UNKNOWN)
+        private set
+
+    /** The same of the other phone's, in a call between two. */
+    var peerQuality by mutableStateOf(ConnectionQuality.UNKNOWN)
+        private set
+
     /** The wait before a call whose other side has gone is ended from here. */
     private var peerGone: Job? = null
 
@@ -283,6 +291,8 @@ object CallEngine {
         val created = reuse ?: createRoom(context, group)
         startedAsVideo = video
         room = created
+        groupRoom = group
+        CallHdMode.begin(context)
 
         // The call's audio session first, and before anything records or plays.
         //
@@ -334,6 +344,7 @@ object CallEngine {
                     // refresh that can also mean the call is over.
                     is RoomEvent.ParticipantConnected,
                     is RoomEvent.ParticipantDisconnected -> {
+                        CallHdMode.peerChanged()
                         refresh(created)
                         watchForEmpty(created)
                         judgeConnections(created)
@@ -358,6 +369,7 @@ object CallEngine {
 
                     is RoomEvent.Reconnected -> {
                         reconnecting = false
+                        CallHdMode.resend()
                         refresh(created)
                         // Looked at again now that the room can be heard.
                         watchForEmpty(created)
@@ -373,6 +385,14 @@ object CallEngine {
                     // no line: see [peerLost].
                     is RoomEvent.ConnectionQualityChanged ->
                         judgeConnections(created, event.participant, event.quality)
+
+                    // Only from the one other person, in a call between two.
+                    is RoomEvent.DataReceived ->
+                        if (room === created && !groupRoom && event.participant != null &&
+                            created.remoteParticipants.size == 1
+                        ) {
+                            CallHdMode.receive(event.topic, event.data)
+                        }
 
                     // Ours or not. A hang-up only has to be tidied up; a
                     // collapse is a call that has just died, and the server and the
@@ -1191,6 +1211,12 @@ object CallEngine {
         if (!keepAudio) CallAudio.end()
         events?.cancel()
         events = null
+        CallHdMode.end()
+        CallNetworkStatus.end()
+        hdVideo = false
+        groupRoom = false
+        localQuality = ConnectionQuality.UNKNOWN
+        peerQuality = ConnectionQuality.UNKNOWN
         emptyRoom?.cancel()
         emptyRoom = null
         peerGone?.cancel()
@@ -1290,6 +1316,10 @@ object CallEngine {
         poorConnection = qualityOf(r.localParticipant) == ConnectionQuality.POOR ||
             others.any { qualityOf(it) == ConnectionQuality.POOR }
         peerLost = others.isNotEmpty() && lost.size == others.size
+        localQuality = qualityOf(r.localParticipant)
+        peerQuality = others.singleOrNull()?.let { qualityOf(it) } ?: ConnectionQuality.UNKNOWN
+        CallNetworkStatus.feed(localQuality, others.map { qualityOf(it) }, reconnecting)
+        tellHd(r)
 
         if (peerLost) {
             if (peerGone != null) return
@@ -1453,6 +1483,58 @@ object CallEngine {
     private fun refresh(r: Room) {
         refreshTracks(r)
         keepVideoOffEarpiece()
+        // A camera published afresh - a full reconnect does that - starts again at the
+        // ordinary ceiling.
+        if (hdVideo) applyVideoCeiling()
+        tellHd(r)
+    }
+
+    /** Whether the room was made for three or more. */
+    private var groupRoom = false
+
+    /** Whether the camera is being sent at [HD_VIDEO_MAX_BITRATE]. Decided by [CallHdMode]. */
+    private var hdVideo = false
+
+    /** Tells [CallHdMode] how the call stands: HD is for two people with their cameras on. */
+    private fun tellHd(r: Room) {
+        if (room !== r) return
+        val them = remoteFeeds.singleOrNull()
+        CallHdMode.update(
+            active = connected && !groupRoom && cameraOn && !screenSharing &&
+                them?.video != null && !them.screen,
+            local = localQuality,
+            remote = peerQuality,
+            reconnecting = reconnecting
+        )
+    }
+
+    /** Raises the camera's bitrate ceiling, or puts back the one it was published with. */
+    internal fun setHdVideo(on: Boolean) {
+        if (hdVideo == on) return
+        hdVideo = on
+        applyVideoCeiling()
+    }
+
+    private fun applyVideoCeiling() {
+        val camera = room?.localParticipant
+            ?.getTrackPublication(io.livekit.android.room.track.Track.Source.CAMERA)
+            ?.track as? io.livekit.android.room.track.LocalVideoTrack ?: return
+        HdVideoSender.setMaxBitrate(camera, if (hdVideo) HD_VIDEO_MAX_BITRATE else VIDEO_MAX_BITRATE)
+    }
+
+    /** One of [CallHdMode]'s messages, to everyone in the room. Lost if it cannot be sent. */
+    internal fun sendHd(data: ByteArray) {
+        val me = room?.localParticipant ?: return
+        if (me.permissions?.canPublishData == false) return
+        scope.launch {
+            runCatching {
+                me.publishData(
+                    data,
+                    io.livekit.android.room.track.DataPublishReliability.RELIABLE,
+                    CallHdMode.TOPIC
+                )
+            }
+        }
     }
 
     private fun refreshTracks(r: Room) {
@@ -1629,6 +1711,9 @@ object CallEngine {
 
     /** Ceiling on what the camera is sent at between two people, in bits per second. */
     private const val VIDEO_MAX_BITRATE = 1_200_000
+
+    /** The ceiling while [CallHdMode] is on: the same 720p, with more bits to send it. */
+    private const val HD_VIDEO_MAX_BITRATE = 2_000_000
 
     /** The same for the full layer of a group call. */
     private const val GROUP_VIDEO_MAX_BITRATE = 1_500_000

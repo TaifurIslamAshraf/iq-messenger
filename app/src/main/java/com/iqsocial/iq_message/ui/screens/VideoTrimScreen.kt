@@ -2,6 +2,8 @@ package com.iqsocial.iq_message.ui.screens
 
 import android.content.Context
 import android.net.Uri
+import android.view.Window
+import android.view.WindowManager
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
@@ -206,6 +208,9 @@ fun VideoTrimScreen(
         }
     }
 
+    // The dialog's own window, once it has one.
+    val window = remember { mutableStateOf<Window?>(null) }
+
     Dialog(
         // Back puts down what is in the hand first. While a handle is held it does nothing:
         // it would close this and take the cut being made with it.
@@ -213,6 +218,8 @@ fun VideoTrimScreen(
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
         LightBarIcons()
+        val view = LocalView.current
+        SideEffect { window.value = (view.parent as? DialogWindowProvider)?.window }
         val d = IqTheme.dimens
         val density = LocalDensity.current
         val bars = WindowInsets.statusBars.union(WindowInsets.displayCutout).getTop(density)
@@ -220,8 +227,10 @@ fun VideoTrimScreen(
         Box(Modifier.fillMaxSize().background(Color.Black)) {
             val chosen = kinds[current]
             val photo = chosen != null && chosen.video == null
-            // Out of the way of a sticker being carried, and of the bin it may be going to.
-            val chrome = if (editor.carrying) 0f else 1f
+            // Out of the way of a sticker being carried, and of the bin it may be going to;
+            // and of words being written, which have a row of their own at either end.
+            // Not seen but still there, so that the photo keeps its place.
+            val chrome = if (editor.carrying || editor.writing) 0f else 1f
             // By its address, so that each has a player, handles and frames of its own,
             // and the last one's are let go.
             key(current) {
@@ -353,6 +362,13 @@ fun VideoTrimScreen(
 
             if (photo) key(current) { ImageEditorOverlay(current, edits, editor) }
         }
+    }
+
+    // After the dialog, which from Android 12 sets this back to "nothing" every time it is
+    // composed again - and a window that asked for nothing is not told how tall the
+    // keyboard is, so what stands on the keyboard would be behind it.
+    SideEffect {
+        window.value?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
     }
 }
 

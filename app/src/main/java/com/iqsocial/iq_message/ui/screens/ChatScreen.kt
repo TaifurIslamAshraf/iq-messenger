@@ -538,6 +538,9 @@ fun ChatScreen(
     var replyingTo by remember(conversationId) { mutableStateOf<ChatMessage?>(null) }
     var emojiOpen by remember(conversationId) { mutableStateOf(false) }
     var trayOpen by remember(conversationId) { mutableStateOf(false) }
+
+    /** Something from the tray is open full screen, over this one, to be edited or sent. */
+    var previewOpen by remember(conversationId) { mutableStateOf(false) }
     val recorder = remember { VoiceRecorder(context) }
     val clipboard = LocalClipboardManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -1276,9 +1279,13 @@ fun ChatScreen(
      * Enforced here, from the keyboard's side, because that is the side this screen
      * does not control. Whatever raised it - a tap on the field, the window coming
      * back, the system restoring focus - the panel goes.
+     *
+     * Unless it came up for the screen over the tray, to write on a photo: this window
+     * is told of that keyboard too, though it is not this one's. That screen belongs to
+     * the tray, so closing the tray closed it, and the writing with it.
      */
     LaunchedEffect(keyboardUp) {
-        if (keyboardUp) {
+        if (keyboardUp && !previewOpen) {
             emojiOpen = false
             trayOpen = false
         }
@@ -2046,6 +2053,7 @@ fun ChatScreen(
                     },
                     onOpenCamera = { openCamera() },
                     onDismiss = { trayOpen = false },
+                    onPreview = { previewOpen = it },
                     onOpenSystemPicker = {
                         trayOpen = false
                         mediaPicker.launch(

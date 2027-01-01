@@ -41,12 +41,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -111,7 +113,12 @@ fun MediaTray(
     onPick: (Uri, trim: VideoTrim?, muted: Boolean) -> Unit,
     onOpenSystemPicker: () -> Unit,
     onOpenCamera: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    /**
+     * Told when something opens full screen, and when it closes. It is this tray's, and
+     * goes if the tray does, so the tray has to be left up for as long as it is open.
+     */
+    onPreview: (Boolean) -> Unit
 ) {
     val d = IqTheme.dimens
     val context = LocalContext.current
@@ -422,6 +429,11 @@ fun MediaTray(
         opened?.let { listOf(it) } ?: chosen.takeIf { reviewing }.orEmpty()
     }
     if (showing.isNotEmpty()) {
+        val tell by rememberUpdatedState(onPreview)
+        DisposableEffect(Unit) {
+            tell(true)
+            onDispose { tell(false) }
+        }
         VideoTrimScreen(
             items = showing,
             trims = trims,
