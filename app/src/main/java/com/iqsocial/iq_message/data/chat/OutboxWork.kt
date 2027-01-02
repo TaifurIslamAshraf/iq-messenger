@@ -1,16 +1,27 @@
 package com.iqsocial.iq_message.data.chat
 
+import android.app.ActivityManager
 import android.content.Context
+import android.os.Build
+import android.os.SystemClock
 import android.util.Log
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
+import androidx.work.ForegroundInfo
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.iqsocial.iq_message.data.auth.SessionStore
+import com.iqsocial.iq_message.data.media.UploadNotification
 import com.iqsocial.iq_message.data.media.UploadQueue
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.util.concurrent.TimeUnit
 
 /**
  * Emptying the queue when the app is not the one asking.
@@ -41,8 +52,67 @@ object OutboxWork {
      */
     private const val NAME = "outbox"
 
-    fun scheduleFor(context: Context) {
+    /** The wait before a worker that asked for another go gets it. Doubles each time. */
+    private const val BACKOFF_S = 15L
+
+    fun scheduleFor(context: Context) = schedule(context, ExistingWorkPolicy.KEEP)
+
+    /**
+     * The same job, for a file that has just been queued. Asked for once its row is
+     * written, never before: a worker that starts first finds nothing to do and ends.
+     *
+     * REPLACE, because [ExistingWorkPolicy.KEEP] drops the request when a worker is
+     * there already - including one on its last line, or one sitting out a long wait
+     * before its next try, neither of which would carry this file.
+     *
+     * One that is at work is told instead of replaced. It may be holding the process up
+     * as a foreground service, and Android lets an app start one of those only while it
+     * is in front: the replacement could be the one that is not allowed to.
+     */
+    fun scheduleUploads(context: Context) {
+        synchronized(gate) {
+            if (carrier?.isStopped == false) {
+                asked = true
+                return
+            }
+        }
+        schedule(context, ExistingWorkPolicy.REPLACE)
+    }
+
+    private val gate = Any()
+
+    /** The worker that is at work in this process, if one is. */
+    private var carrier: OutboxWorker? = null
+
+    /** Something was queued since it last looked. */
+    private var asked = false
+
+    internal fun begin(worker: OutboxWorker) = synchronized(gate) {
+        carrier = worker
+        asked = false
+    }
+
+    /**
+     * Whether [worker] has to go round again. If not, it is no longer the one to tell -
+     * decided in one step, so that nothing can be queued in between and heard by nobody.
+     */
+    internal fun again(worker: OutboxWorker): Boolean = synchronized(gate) {
+        if (asked && !worker.isStopped) {
+            asked = false
+            true
+        } else {
+            end(worker)
+            false
+        }
+    }
+
+    internal fun end(worker: OutboxWorker) = synchronized(gate) {
+        if (carrier === worker) carrier = null
+    }
+
+    private fun schedule(context: Context, policy: ExistingWorkPolicy) {
         val request = OneTimeWorkRequestBuilder<OutboxWorker>()
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, BACKOFF_S, TimeUnit.SECONDS)
             .setConstraints(
                 Constraints.Builder()
                     .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -52,7 +122,7 @@ object OutboxWork {
 
         runCatching {
             WorkManager.getInstance(context.applicationContext)
-                .enqueueUniqueWork(NAME, ExistingWorkPolicy.KEEP, request)
+                .enqueueUniqueWork(NAME, policy, request)
         }.onFailure {
             // Not fatal: a running app still drains on its own. Said out loud
             // because what is lost is exactly the case nobody is watching - the
@@ -89,23 +159,128 @@ class OutboxWorker(
         // account that is no longer here, and the sign-out emptied it.
         if (token.isNullOrBlank()) return Result.success()
 
-        return runCatching {
+        OutboxWork.begin(this)
+        return try {
             ChatMessages.recoverInterrupted(app)
-            Outbox.drainNow(app)
-            UploadQueue.resumeNow(app, token)
-            // Not done while a photo or a voice note is still going up - including
-            // one started in the app a moment before it was closed. Returning now
-            // would let the system freeze the process with it half sent.
-            UploadQueue.finishRunning()
-            // A finished upload has just become a message waiting to go.
-            Outbox.drainNow(app)
-            if (UploadQueue.stillSending()) Result.retry() else Result.success()
-        }.getOrElse {
+            coroutineScope {
+                val showing = launch { show() }
+                do {
+                    Outbox.drainNow(app)
+                    // Not done while a photo or a voice note is still going up -
+                    // including one started in the app a moment before it was closed.
+                    // Returning now would let the system freeze the process with it
+                    // half sent.
+                    UploadQueue.finish(app, token) {
+                        if (inForeground) FOREGROUND_LIMIT_MS else LIMIT_MS
+                    }
+                    // A finished upload has just become a message waiting to go.
+                    Outbox.drainNow(app)
+                } while (OutboxWork.again(this@OutboxWorker))
+                showing.cancel()
+            }
+            // Asked of the stored rows, not of what is running this second: one that
+            // stopped for the network is not running, and is not done either.
+            if (UploadQueue.unfinished(app)) Result.retry() else Result.success()
+        } catch (e: CancellationException) {
+            // Stopped by the system, which has already decided what happens next.
+            throw e
+        } catch (e: Exception) {
             // Asking to be run again rather than reporting failure. Anything that
             // got this far is a message somebody wrote, and the queue has already
             // decided for itself what is worth giving up on.
-            Log.w("OutboxWork", "The queue did not empty; asking for another go", it)
+            Log.w(TAG, "The queue did not empty; asking for another go", e)
             Result.retry()
+        } finally {
+            OutboxWork.end(this)
+            if (inForeground) UploadNotification.clear(app)
         }
+    }
+
+    /** Whether this has become a foreground service, and is not to be paused. */
+    @Volatile
+    private var inForeground = false
+
+    /**
+     * Becomes a foreground service while there are files to send, and says how far they
+     * have got for as long as it is one.
+     *
+     * An ordinary worker keeps the process going on most phones. Some makers stop it
+     * seconds after the app is swiped away all the same, and a video that was a tenth
+     * of the way up stayed there until the app was next opened.
+     */
+    private suspend fun show() {
+        val began = SystemClock.elapsedRealtime()
+        var drawn: UploadQueue.Status? = null
+        var tryAfter = 0L
+        while (true) {
+            val now = UploadQueue.status()
+            val clock = SystemClock.elapsedRealtime()
+            when {
+                now == null -> Unit
+                inForeground -> if (now != drawn) {
+                    UploadNotification.update(applicationContext, now)
+                    drawn = now
+                }
+                // Before Android 12 the notification shows at once, so a photo that is
+                // gone in a second is not worth one. Android 12 and up hold it back
+                // themselves, and only allow this at all while the app is in front - so
+                // there it is not put off.
+                clock >= tryAfter && (now.heavy || clock - began > SMALL_WAIT_MS ||
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) -> {
+                    promote(now)
+                    drawn = now
+                    // Refused because the app is not in front. Asked again when it is.
+                    if (!inForeground) tryAfter = if (appInFront()) clock + TRY_AGAIN_MS else clock
+                }
+            }
+            delay(TICK_MS)
+        }
+    }
+
+    /**
+     * Asks to become a foreground service, and carries on as it was if it may not.
+     *
+     * Android 12 and up refuse one started from the background with
+     * `ForegroundServiceStartNotAllowedException`, and Android 15 one that has used up
+     * its hours for the day. Neither is a failure: the uploads are running either way,
+     * for as long as the system lets an ordinary worker run.
+     */
+    private suspend fun promote(status: UploadQueue.Status) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !appInFront()) return
+        try {
+            setForeground(UploadNotification.foreground(applicationContext, status))
+            inForeground = true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Not allowed in the foreground; sending as an ordinary worker", e)
+        }
+    }
+
+    private fun appInFront(): Boolean {
+        val state = ActivityManager.RunningAppProcessInfo()
+        ActivityManager.getMyMemoryState(state)
+        return state.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+    }
+
+    override suspend fun getForegroundInfo(): ForegroundInfo =
+        UploadNotification.foreground(applicationContext, UploadQueue.status())
+
+    private companion object {
+        const val TAG = "OutboxWork"
+
+        /** How often it looks: often enough for a percentage, not for every percent. */
+        const val TICK_MS = 1_000L
+
+        /** How long a small file is given before it is worth a notification. */
+        const val SMALL_WAIT_MS = 3_000L
+
+        const val TRY_AGAIN_MS = 10_000L
+
+        /** Under the ten minutes the system gives an ordinary worker. */
+        const val LIMIT_MS = 8 * 60_000L
+
+        /** Under the six hours a day Android 15 gives a data sync service. */
+        const val FOREGROUND_LIMIT_MS = 5 * 60 * 60_000L
     }
 }

@@ -701,8 +701,8 @@ class CameraFilter : VideoProcessor {
          * Mid-tones up, black point held: `c + m*c*(1 - c)` is zero at black and
          * white and largest in the middle. On its own that still steepened the
          * near-blacks - about 1.45x at the old full lift - which is the shadows'
-         * grain made bigger. So the lift is also faded out below a luma of 0.30
-         * and gone below 0.08: a dark background and dark hair stay as they were,
+         * grain made bigger. So the lift is also faded out below a luma of 0.22
+         * and gone below 0.05: a dark background and dark hair stay as they were,
          * quiet, while a face in the mid-tones still comes up.
          *
          * No contrast boost. It used to add 9% at full lift, and contrast is a
@@ -717,7 +717,7 @@ class CameraFilter : VideoProcessor {
                 vec3 colour = texture2D(uTexture, vPlain).rgb;
                 if (uBrightness > 0.01) {
                     float luma = dot(colour, vec3(0.299, 0.587, 0.114));
-                    float guard = smoothstep(0.08, 0.30, luma);
+                    float guard = smoothstep(0.05, 0.22, luma);
                     colour = colour + (uBrightness * 1.08 * guard) * colour * (1.0 - colour);
                     // A touch warmer as it lifts: lifted skin under a dim bulb
                     // reads grey-green otherwise.

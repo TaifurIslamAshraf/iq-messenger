@@ -127,6 +127,10 @@ data class Message(
     /** 0..1 while uploading, or -1 when there is no upload to report. */
     val uploadProgress: Float = -1f,
     val uploadFailed: Boolean = false,
+    /** Why, in words for the person. */
+    val uploadError: String = "",
+    /** Bytes it would take to send it whole, when that is a choice to be made. 0 when not. */
+    val uploadFullSize: Long = 0L,
     /**
      * The card under a link, once the server has fetched the page.
      *

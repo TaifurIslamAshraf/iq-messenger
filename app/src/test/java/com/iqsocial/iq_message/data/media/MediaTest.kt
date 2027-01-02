@@ -35,6 +35,13 @@ class MediaPreparerTest {
     }
 
     @Test
+    fun `any audio type is declared as audio`() {
+        listOf("audio/mpeg", "audio/mp4", "audio/ogg", "audio/x-wav", "audio/flac", "AUDIO/AAC").forEach {
+            assertEquals(it, MediaPreparer.Kind.AUDIO, MediaPreparer.kindFor(it))
+        }
+    }
+
+    @Test
     fun `a missing type is still sendable`() {
         assertEquals(MediaPreparer.Kind.DOCUMENT, MediaPreparer.kindFor(""))
         assertEquals(
@@ -72,6 +79,87 @@ class MediaPreparerTest {
         assertEquals(16L * 1024 * 1024, MediaPreparer.Kind.VOICE.maxBytes)
         assertEquals(100L * 1024 * 1024, MediaPreparer.Kind.AUDIO.maxBytes)
         assertEquals(100L * 1024 * 1024, MediaPreparer.Kind.DOCUMENT.maxBytes)
+    }
+}
+
+/** That a photo taken with the phone upright arrives upright. */
+class PhotoTurnTest {
+
+    /** Where the top left of the stored picture is shown: right or left, bottom or top. */
+    private fun corner(orientation: Int): Pair<Boolean, Boolean> {
+        val turn = MediaPreparer.turnFor(orientation)
+        var x = -1
+        var y = -1
+        repeat(turn.degrees / 90) {
+            val was = x
+            x = -y
+            y = was
+        }
+        if (turn.mirrored) x = -x
+        return (x > 0) to (y > 0)
+    }
+
+    @Test
+    fun `each orientation puts the first pixel where EXIF says it goes`() {
+        // The table in the EXIF standard, 1 to 8.
+        val right = listOf(false, true, true, false, false, true, true, false)
+        val bottom = listOf(false, false, true, true, false, false, true, true)
+        for (i in 0 until 8) {
+            assertEquals("orientation ${i + 1}", right[i] to bottom[i], corner(i + 1))
+        }
+    }
+
+    @Test
+    fun `a photo on its side is declared the way it is shown`() {
+        for (o in 1..4) assertEquals(4000 to 3000, MediaPreparer.uprightSize(4000, 3000, o))
+        for (o in 5..8) assertEquals(3000 to 4000, MediaPreparer.uprightSize(4000, 3000, o))
+    }
+
+    @Test
+    fun `an orientation that means nothing is left alone`() {
+        for (o in listOf(-1, 0, 1, 9)) {
+            assertEquals(MediaPreparer.Turn.NONE, MediaPreparer.turnFor(o))
+        }
+    }
+
+    @Test
+    fun `a screenshot is not opened to ask which way up it is`() {
+        for (mime in listOf("image/png", "image/gif", "image/bmp", "", null)) {
+            val turn = turnOf(mime) { throw AssertionError("$mime was opened") }
+            assertEquals(MediaPreparer.Turn.NONE, turn)
+        }
+    }
+
+    @Test
+    fun `what a camera writes is asked once, and closed again`() {
+        for (mime in listOf("image/jpeg", "image/heic", "image/heif", "image/webp")) {
+            var opened = 0
+            var closed = 0
+            turnOf(mime) {
+                opened++
+                object : java.io.ByteArrayInputStream(ByteArray(0)) {
+                    override fun close() {
+                        closed++
+                    }
+                }
+            }
+            assertEquals(mime, 1, opened)
+            assertEquals(mime, 1, closed)
+        }
+    }
+
+    @Test
+    fun `a photo that cannot be asked is shown as it is`() {
+        assertEquals(MediaPreparer.Turn.NONE, turnOf("image/jpeg") { null })
+        assertEquals(
+            MediaPreparer.Turn.NONE,
+            turnOf("image/jpeg") { throw java.io.FileNotFoundException() }
+        )
+    }
+
+    @Test
+    fun `a photo without HD keeps enough to be read`() {
+        assertEquals(1280, MediaPreparer.STANDARD_EDGE)
     }
 }
 
@@ -117,7 +205,72 @@ class VideoCompressorTest {
 
     @Test
     fun `a small video of unknown length is left alone`() {
-        assertFalse(VideoCompressor.needsCompressing(1280, 720, 0, 200 * mb))
+        assertFalse(VideoCompressor.needsCompressing(1280, 720, 0, 20 * mb))
+    }
+
+    @Test
+    fun `a large video of unknown length is not sent whole in silence`() {
+        assertTrue(VideoCompressor.needsCompressing(1280, 720, 0, 200 * mb))
+    }
+}
+
+/** How large a photo is opened to be looked at, and what is read into memory to do it. */
+class FullPhotoTest {
+
+    private fun read(w: Int, h: Int, edge: Int = MediaCache.FULL_EDGE): Pair<Int, Int> {
+        val sample = MediaCache.fullSample(w, h, edge)
+        return w / sample to h / sample
+    }
+
+    private fun shown(w: Int, h: Int, edge: Int = MediaCache.FULL_EDGE): Pair<Int, Int> {
+        val (rw, rh) = read(w, h, edge)
+        return PreviewBitmap.size(rw, rh, edge)
+    }
+
+    @Test
+    fun `a photo inside the limit is opened pixel for pixel`() {
+        // Sent without HD, edited, a tall screenshot, and one right at the limit.
+        for ((w, h) in listOf(1280 to 960, 960 to 1280, 2048 to 1536, 1080 to 2400, 2560 to 1920, 300 to 200)) {
+            assertEquals(1, MediaCache.fullSample(w, h, MediaCache.FULL_EDGE))
+            assertEquals(w to h, shown(w, h))
+        }
+    }
+
+    @Test
+    fun `a camera photo is opened at the limit and no less`() {
+        // 12, 24, 48, 50 and 108 megapixels.
+        for ((w, h) in listOf(4032 to 3024, 5712 to 4284, 8064 to 6048, 6120 to 8160, 12000 to 9000)) {
+            val (sw, sh) = shown(w, h)
+            assertEquals("${w}x$h", 2560, maxOf(sw, sh))
+            assertEquals(w.toDouble() / h, sw.toDouble() / sh, 0.01)
+        }
+    }
+
+    @Test
+    fun `however large the photo, what is read in is bounded`() {
+        for (edge in listOf(MediaCache.FULL_EDGE, MediaCache.LESS_EDGE)) {
+            for (w in 1_000..16_000 step 500) for (h in 1_000..16_000 step 500) {
+                val (rw, rh) = read(w, h, edge)
+                assertTrue("${w}x$h read at ${rw}x$rh", maxOf(rw, rh) < 2 * edge)
+                assertTrue(maxOf(rw, rh) >= minOf(edge, maxOf(w, h)))
+            }
+        }
+    }
+
+    @Test
+    fun `short of memory it is still sharper than the bubble`() {
+        assertEquals(1600 to 1200, shown(4032, 3024, MediaCache.LESS_EDGE))
+        assertTrue(MediaCache.LESS_EDGE > PreviewBitmap.MAX_EDGE)
+        // A quarter of what the first try reads, for a photo of 12 megapixels.
+        assertEquals(1, MediaCache.fullSample(4032, 3024, MediaCache.FULL_EDGE))
+        assertEquals(2, MediaCache.fullSample(4032, 3024, MediaCache.LESS_EDGE))
+    }
+
+    @Test
+    fun `a small heap is not asked for the largest`() {
+        val mb = 1024L * 1024
+        assertEquals(listOf(2560, 1600), MediaCache.fullEdges(256 * mb))
+        assertEquals(listOf(1600), MediaCache.fullEdges(128 * mb))
     }
 }
 

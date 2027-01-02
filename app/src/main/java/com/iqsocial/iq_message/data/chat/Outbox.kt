@@ -406,6 +406,8 @@ object Outbox {
                         // The bubble stays, marked, so the words are still there to
                         // be copied or sent again.
                         dao.setSendState(work.clientId, SendState.FAILED)
+                        // One with a file is drawn by its upload, so that says it too.
+                        UploadQueue.refused(work.clientId, outcome.why)
                     }
                 }
             }
@@ -437,7 +439,7 @@ object Outbox {
                 // If this message came from an upload, its placeholder has been
                 // standing in for it until now. Retired here rather than when the
                 // upload finished, so the thread is never showing neither of them.
-                UploadQueue.handedOver(work.clientId, result.data.id)
+                UploadQueue.handedOver(app, work.clientId, result.data.id)
                 Outcome.Done
             }
 

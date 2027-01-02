@@ -38,6 +38,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -50,6 +51,7 @@ import com.iqsocial.iq_message.data.auth.SessionStore
 import com.iqsocial.iq_message.data.call.CallAudio
 import com.iqsocial.iq_message.data.call.CallCenter
 import com.iqsocial.iq_message.data.call.CallEngine
+import com.iqsocial.iq_message.data.call.CallGate
 import com.iqsocial.iq_message.data.profile.ProfileCache
 import com.iqsocial.iq_message.data.call.CallScreenLock
 import com.iqsocial.iq_message.data.call.CallService
@@ -82,6 +84,7 @@ import com.iqsocial.iq_message.data.remote.CallStatus
 import com.iqsocial.iq_message.data.remote.CallType
 import com.iqsocial.iq_message.data.remote.ChatSocket
 import com.iqsocial.iq_message.data.remote.TransferTotals
+import com.iqsocial.iq_message.ui.components.CallGateHost
 import com.iqsocial.iq_message.ui.components.CallPermissions
 import com.iqsocial.iq_message.ui.components.ChatHeadsGate
 import com.iqsocial.iq_message.ui.components.ContactsAccessGate
@@ -125,7 +128,9 @@ import com.iqsocial.iq_message.ui.screens.VideoCallScreen
 import com.iqsocial.iq_message.ui.screens.WaitingCallBar
 import com.iqsocial.iq_message.ui.screens.rememberAuthRepository
 import com.iqsocial.iq_message.ui.theme.CallBlack
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 /**
  * Destinations in the prototype.
  *
@@ -139,6 +144,9 @@ import kotlinx.coroutines.launch
  * and a leisurely fade over "Connected" reads as the app being slow to notice.
  */
 private const val CALL_FADE_MS = 160
+
+/** How long the floating window is given to appear before back stops waiting for it. */
+private const val PIP_ARRIVES_MS = 2_000L
 
 sealed interface Route {
     data object Login : Route
@@ -499,8 +507,16 @@ fun IqApp(
     val live = CallCenter.call
     /** In the panel: the call already running as it opened, which is left alone. */
     val callAtOpen = remember { CallCenter.call?.id }
-    // Asked for while the call is already connecting, not before it. Waiting on a
-    // dialog first would put a silence at the front of every call.
+    // Asked for before the call is placed or answered - see [CallGate]. The panel
+    // cannot ask, so a call placed from it goes to the app, which does.
+    if (floating) {
+        val wanted = CallGate.want
+        LaunchedEffect(wanted) { if (wanted != null) onHandOff() }
+    } else {
+        CallGateHost()
+    }
+    // And again during a call that started without: one answered from its
+    // notification, or on a locked phone.
     if (live != null && !floating) CallPermissions()
     // Ringing for this person - not the same as the call's own status, in a group.
     val ringingHere = CallCenter.ringingHere
@@ -867,6 +883,28 @@ fun IqApp(
     }
 
     /**
+     * Back put a call with a picture into the floating window, and its screen is
+     * still up to be drawn there.
+     *
+     * The step back waits for the window to close. Taken at once it took the picture
+     * off screen as the window was opening, and the one made for the window in its
+     * place was blank until it had a surface and a frame. Behind the window nothing
+     * shows the difference; when it closes the app is where back was going.
+     */
+    var steppingBack by remember { mutableStateOf(false) }
+    LaunchedEffect(steppingBack) {
+        if (!steppingBack) return@LaunchedEffect
+        val floated = withTimeoutOrNull(PIP_ARRIVES_MS) {
+            snapshotFlow { CallWindow.inPip }.first { it }
+        }
+        if (floated != null) snapshotFlow { CallWindow.inPip }.first { !it }
+        steppingBack = false
+        // Unless the call was asked for again meanwhile, or is over and has been
+        // taken off the stack already.
+        if (setAside != null && setAside == CallCenter.call?.id && nav.current.isCall) nav.pop()
+    }
+
+    /**
      * Back, during a call, never leaves the call behind.
      *
      * Two cases, and they are the same promise answered twice. On the call screen it
@@ -903,11 +941,15 @@ fun IqApp(
             return@BackHandler
         }
         if (minimisable && live != null) {
-            context.activity()?.enterCallPip()
+            val floated = context.activity()?.enterCallPip() == true
             // Put aside by name, so the routing effect reads this as a call the
             // person stepped away from rather than one it has yet to show.
             setAside = live?.id
-            nav.pop()
+            if (floated && (nav.current is Route.VideoCall || hasPicture)) {
+                steppingBack = true
+            } else {
+                nav.pop()
+            }
             return@BackHandler
         }
 
@@ -1133,8 +1175,12 @@ fun IqApp(
              * followed out of the app, which floats a window with a *chat* in it.
              * That case is handled at the end of this file instead, over the screen
              * rather than in place of it; see there for why the difference matters.
+             *
+             * Not a call with a picture: [VideoCallScreen] draws the window itself, so
+             * that the picture is the same view in and out of it and never goes blank.
              */
-            if (CallWindow.inPip && route.isCall) {
+            val pictured = route is Route.VideoCall || (route is Route.AudioCall && hasPicture)
+            if (CallWindow.inPip && route.isCall && !pictured) {
                 CallPipScreen()
                 return@AnimatedContent
             }
@@ -1174,8 +1220,8 @@ fun IqApp(
                         onOpenRequests = { nav.push(Route.Requests) },
                         // Placing a call is not navigation: the call puts its own screen
                         // up once the server has one, through the effect above.
-                        onAudioCall = { CallCenter.start(context, it, CallType.AUDIO) },
-                        onVideoCall = { CallCenter.start(context, it, CallType.VIDEO) },
+                        onAudioCall = { CallGate.start(context, it, CallType.AUDIO) },
+                        onVideoCall = { CallGate.start(context, it, CallType.VIDEO) },
                         onNewMessage = { nav.push(Route.PeopleSearch) },
                         onOpenReel = { nav.push(Route.Reels(it)) },
                         onSearch = { nav.push(Route.ChatSearch) },
@@ -1305,8 +1351,8 @@ fun IqApp(
                     knownName = route.name,
                     knownPhoto = route.photo,
                     onBack = { nav.pop() },
-                    onAudioCall = { CallCenter.start(context, it, CallType.AUDIO) },
-                    onVideoCall = { CallCenter.start(context, it, CallType.VIDEO) },
+                    onAudioCall = { CallGate.start(context, it, CallType.AUDIO) },
+                    onVideoCall = { CallGate.start(context, it, CallType.VIDEO) },
                     conversationId = route.conversationId.takeIf { it.isNotBlank() },
                     onOpenShared = { message ->
                         // Opened from that chat, so back is the chat - with the
@@ -1358,8 +1404,8 @@ fun IqApp(
                             )
                         )
                     },
-                    onAudioCall = { CallCenter.start(context, it, CallType.AUDIO) },
-                    onVideoCall = { CallCenter.start(context, it, CallType.VIDEO) }
+                    onAudioCall = { CallGate.start(context, it, CallType.AUDIO) },
+                    onVideoCall = { CallGate.start(context, it, CallType.VIDEO) }
                 )
 
                 // All three end themselves through CallCenter; the effect above takes
@@ -1372,13 +1418,13 @@ fun IqApp(
                     }
                     IncomingCallScreen(
                         onDecline = { CallCenter.decline(context) },
-                        onAccept = { CallCenter.accept(context) }
+                        onAccept = { CallGate.accept(context) }
                     )
                 }
 
                 // The window is a thumbnail, so what goes in it is not the call screen
                 // shrunk - it is a different, much smaller thing. That choice is made
-                // above, for every route, so neither screen here has to know about it.
+                // above for a voice call, and by [VideoCallScreen] for its own picture.
                 Route.VideoCall -> VideoCallScreen(
                     onMinimize = { minimise(nav, { setAside = it }, live?.id) },
                     onEnd = { CallCenter.end(context) }

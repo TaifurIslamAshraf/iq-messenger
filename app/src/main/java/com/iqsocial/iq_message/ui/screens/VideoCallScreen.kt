@@ -9,6 +9,7 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitEachGesture
+import com.iqsocial.iq_message.data.remote.CallStatus
 import com.iqsocial.iq_message.data.remote.CallType
 import androidx.compose.ui.text.style.TextAlign
 import com.iqsocial.iq_message.ui.components.Avatar
@@ -73,6 +74,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -86,8 +88,12 @@ import com.iqsocial.iq_message.data.profile.SettingsRepository
 import com.iqsocial.iq_message.data.call.CallCenter
 import com.iqsocial.iq_message.data.call.CallAudio
 import com.iqsocial.iq_message.data.call.CallEngine
+import com.iqsocial.iq_message.data.call.CallHdMode
+import com.iqsocial.iq_message.data.call.CallNetworkStatus
+import com.iqsocial.iq_message.data.call.CallWindow
 import com.iqsocial.iq_message.data.profile.MeRepository
 import com.iqsocial.iq_message.ui.components.CallVideo
+import com.iqsocial.iq_message.ui.components.HeldCallVideo
 import com.iqsocial.iq_message.ui.components.HumpedBarShape
 import com.iqsocial.iq_message.ui.components.KeepScreenOn
 import com.iqsocial.iq_message.ui.components.avatarBrush
@@ -164,9 +170,18 @@ fun VideoCallScreen(
         }
     }
 
+    /**
+     * Drawn into the floating window. This screen stays up there rather than giving
+     * way to another, so the picture is the same view before, during and after: a
+     * new one has a drawing surface to make and a frame to wait for, and was blank
+     * until it had both.
+     */
+    val pip = CallWindow.inPip
+
     // A video call is watched without being touched, so the idle timeout has no
-    // idea anyone is there and dims the screen mid-conversation.
-    KeepScreenOn()
+    // idea anyone is there and dims the screen mid-conversation. Not in the floating
+    // window, where the phone is being used for something else.
+    if (!pip) KeepScreenOn()
 
     BoxWithConstraints(
         Modifier
@@ -217,10 +232,19 @@ fun VideoCallScreen(
         var ringOn by remember { mutableStateOf(false) }
         // A light for a camera that is off lights nobody; it goes off with it.
         LaunchedEffect(cameraOn) { if (!cameraOn) ringOn = false }
-        val lightOffered = cameraOn && (dark || ringOn)
-        FullBrightness(active = ringOn)
+        // Once in a call: until it is used, sent away, or has been up long enough.
+        val prompted = cameraOn && dark && !ringOn && call != null &&
+            RingLight.dismissedFor != call.id
+        val lightOffered = cameraOn && (prompted || ringOn)
+        LaunchedEffect(call?.id, prompted && chrome && !pip) {
+            if (!prompted || !chrome || pip) return@LaunchedEffect
+            delay(RingLight.PROMPT_MS)
+            RingLight.dismissPrompt(call?.id)
+        }
+        LaunchedEffect(ringOn) { if (ringOn) RingLight.dismissPrompt(call?.id) }
+        FullBrightness(active = ringOn && !pip)
         // The picture brightened by however dark the room is, with the camera on.
-        AutoLowLightLift(active = cameraOn, ringOn = ringOn)
+        AutoLowLightLift(active = cameraOn, ringOn = ringOn && !pip)
 
         // The light is for your own face, so turning it on puts your own camera
         // in the clear middle of it, where you can see what the light is doing.
@@ -245,14 +269,22 @@ fun VideoCallScreen(
         Box(
             Modifier
                 .fillMaxSize()
-                .background(avatarBrush(person.seed))
+                .background(if (pip) SolidColor(Color.Black) else avatarBrush(person.seed))
                 // The tap that puts the controls away. It sits on the picture
                 // rather than on the whole screen, so a tap meant for a button is
                 // taken by the button and never reaches here.
                 .pointerInput(Unit) { detectTapGestures { chrome = !chrome } }
         ) {
             val feeds = CallEngine.remoteFeeds
-            if (CallEngine.screenSharing) {
+            // In the floating window whichever view is already up goes on being it,
+            // and only the track in it changes: theirs, or your own until there is one.
+            val floated = if (pip) {
+                CallEngine.remoteVideo ?: CallEngine.localVideo?.takeIf { cameraOn }
+            } else null
+            if (pip && (CallEngine.screenSharing || floated == null || feeds.size > 1)) {
+                // No single picture to carry over: sharing, a grid, or no camera.
+                CallPipScreen()
+            } else if (CallEngine.screenSharing) {
                 // Sharing: nobody's camera, as on Messenger - theirs is put away
                 // along with this one, and their face stands in the middle so the
                 // screen still says who the call is with.
@@ -265,9 +297,9 @@ fun VideoCallScreen(
                 // Swapped: your own camera fills the screen, mirrored only on the front lens.
                 key(CallEngine.selfViewEpoch) {
                     CallVideo(
-                        track = CallEngine.localVideo,
+                        track = floated ?: CallEngine.localVideo,
                         modifier = Modifier.fillMaxSize(),
-                        mirror = CallEngine.frontCamera
+                        mirror = CallEngine.frontCamera && !pip
                     )
                 }
             } else if (feeds.size > 1) {
@@ -306,15 +338,26 @@ fun VideoCallScreen(
             } else {
                 // A shared screen is shown whole: cropped to fill, its edges -
                 // where a phone keeps its status bar and its buttons - are lost.
-                CallVideo(
-                    track = CallEngine.remoteVideo,
+                //
+                // A camera they switched off is still published, only muted; one that
+                // dropped is not there at all until they are back.
+                val theirCameraOff = remember(feeds) {
+                    feeds.firstOrNull()?.let { it.video == null } == true &&
+                        CallEngine.renderRoom?.remoteParticipants?.values.orEmpty().any { p ->
+                            p.videoTrackPublications.any { it.first.muted }
+                        }
+                }
+                HeldCallVideo(
+                    track = floated ?: CallEngine.remoteVideo,
+                    cameraOff = theirCameraOff,
+                    standIn = if (pip) SolidColor(Color.Black) else avatarBrush(person.seed),
                     modifier = Modifier.fillMaxSize(),
                     fill = feeds.firstOrNull()?.screen != true
                 )
             }
             // The scrim goes over whichever of the two is showing, so the controls
             // and the name stay readable against a bright picture.
-            Box(
+            if (!pip) Box(
                 Modifier
                     .fillMaxSize()
                     .background(
@@ -326,6 +369,10 @@ fun VideoCallScreen(
                     )
             )
         }
+
+        // The floating window is the picture and nothing else: it passes no touch to
+        // what is drawn in it, so a control there is a picture of a control.
+        if (pip) return@BoxWithConstraints
 
         // Over the picture and under everything else: the white has a hole in the
         // middle for the call, and your own preview and the controls stay on top.
@@ -357,6 +404,45 @@ fun VideoCallScreen(
                 wide = maxWidth,
                 tall = maxHeight
             )
+        }
+
+        // How each side's line is doing - see CallNetworkStatus. In a group, only yours.
+        val lineUp = CallEngine.connected && call?.status == CallStatus.ONGOING
+        val you = CallNetworkStatus.you
+        val other = CallNetworkStatus.other
+            .takeIf { call?.isGroup != true && CallEngine.remoteFeeds.size <= 1 }
+
+        // With the controls away a good line goes with them, but a bad one stays: it is
+        // the answer to why the picture has just stopped.
+        AnimatedVisibility(
+            visible = !chrome && lineUp && (you.trouble || other?.trouble == true),
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.TopStart)
+        ) {
+            Column(
+                Modifier
+                    // The ring light is white up here, which white words are lost on.
+                    .then(
+                        if (ringOn) Modifier
+                            .fillMaxWidth()
+                            .background(Color.Black.copy(alpha = 0.55f))
+                        else Modifier
+                    )
+                    .statusBarsPadding()
+                    .padding(
+                        start = d.gutterTight,
+                        end = d.gutterTight + roomFor + d.gapSm,
+                        top = d.gapMd,
+                        bottom = d.gapSm
+                    )
+            ) {
+                YouLineCard(you, Modifier.shrinkToFit())
+                if (other != null) {
+                    Spacer(Modifier.height(d.gapXs))
+                    OtherLineText(other, Modifier.shrinkToFit())
+                }
+            }
         }
 
         AnimatedVisibility(
@@ -441,16 +527,30 @@ fun VideoCallScreen(
                         // doing until then. A header reading 0:00 over a phone that
                         // is still ringing is the screen answering a question it has
                         // not been asked and not answering the one it has.
-                        Text(
-                            // The timer gives way while the line is down: it
-                            // would be counting a call nobody can hear.
-                            if (seconds > 0 && standing.connected) formatDuration(seconds)
-                            else standing.label,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = Color.White.copy(alpha = 0.9f),
-                            fontWeight = FontWeight.Normal,
-                            maxLines = 1
-                        )
+                        Row(
+                            if (lineUp) Modifier.shrinkToFit() else Modifier,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                // While the line is down it is the two lines beside
+                                // and below that say so, and whose it is.
+                                if (seconds > 0 && (standing.connected || lineUp)) {
+                                    formatDuration(seconds)
+                                } else standing.label,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = Color.White.copy(alpha = 0.9f),
+                                fontWeight = FontWeight.Normal,
+                                maxLines = 1
+                            )
+                            if (lineUp) {
+                                Spacer(Modifier.width(d.scaled(7)))
+                                YouLineCard(you)
+                            }
+                        }
+                        if (lineUp && other != null) {
+                            Spacer(Modifier.height(d.scaled(3)))
+                            OtherLineText(other, Modifier.shrinkToFit())
+                        }
                         // Shown only when the call actually is one.
                         //
                         // This line was unconditional, and it was the app's most
@@ -485,6 +585,17 @@ fun VideoCallScreen(
                             }
                         }
                     }
+                }
+
+                // Under the buttons, clear of the lines beside them and of the self-view.
+                if (CallHdMode.toggleShown) {
+                    HdToggle(
+                        on = CallHdMode.on,
+                        onClick = {
+                            if (CallHdMode.on) CallHdMode.turnOff() else CallHdMode.turnOn()
+                        },
+                        modifier = Modifier.padding(start = d.gutterTight, top = d.gapSm)
+                    )
                 }
 
                 if (looks) {
@@ -536,11 +647,45 @@ fun VideoCallScreen(
             RingLightControl(
                 on = ringOn,
                 onToggle = { ringOn = it },
+                onDismiss = { RingLight.dismissPrompt(call?.id) },
                 modifier = Modifier.onSizeChanged { lightTall = it.height }
             )
         }
 
-        LowCallVolumeHint(Modifier.align(Alignment.TopCenter))
+        // HD - see CallHdMode - just above the bar, and above the light's card when
+        // that is up too.
+        val overBar = endBtn + ctrl + d.gapXl + if (lightOffered) {
+            with(LocalDensity.current) { lightTall.toDp() } + d.gapSm
+        } else 0.dp
+        val offerHd = CallHdMode.offered && chrome
+        LaunchedEffect(offerHd) { if (offerHd) CallHdMode.offerSeen() }
+        AnimatedVisibility(
+            visible = offerHd,
+            enter = slideInVertically { it } + fadeIn(),
+            exit = slideOutVertically { it } + fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(start = d.gutterTight, end = d.gutterTight, bottom = overBar)
+        ) {
+            HdOffer(onAccept = { CallHdMode.turnOn() }, onDismiss = { CallHdMode.dismiss() })
+        }
+        AnimatedVisibility(
+            visible = CallHdMode.notice,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = if (chrome) overBar else d.gapXl)
+        ) { HdNotice() }
+
+        // A little lower than it puts itself, clear of the lines under the timer.
+        LowCallVolumeHint(
+            Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = if (CallHdMode.toggleShown) d.gapXl + d.gapMd else d.gapSm)
+        )
 
         AnimatedVisibility(
             visible = chrome,

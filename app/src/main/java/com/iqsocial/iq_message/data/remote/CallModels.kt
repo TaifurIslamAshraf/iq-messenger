@@ -1,6 +1,7 @@
 package com.iqsocial.iq_message.data.remote
 
 import androidx.compose.runtime.Immutable
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** `audio` or `video`; video starts with the camera on. */
@@ -147,7 +148,55 @@ data class ChatCall(
             e2ee = false,
             missed = false
         )
+
+        /** What [toJson] wrote, or null for anything else. */
+        fun parse(raw: String?): ChatCall? = raw
+            ?.let { runCatching { from(JSONObject(it)) }.getOrNull() }
+            ?.takeIf { it.id.isNotBlank() }
     }
+
+    /**
+     * The call as the API would have sent it, so [from] reads it back.
+     *
+     * For the Answer button, which may be pressed in a process that never heard of
+     * the call.
+     */
+    fun toJson(): JSONObject = JSONObject()
+        .put("id", id)
+        .put("status", status.value)
+        .put("end_reason", endReason?.value)
+        .put("answered_at", answeredAt)
+        .put("ended_at", endedAt)
+        .put("mode", mode)
+        .put("participants", JSONArray().apply {
+            participants.forEach { p ->
+                put(
+                    JSONObject()
+                        .put("uid", p.uid)
+                        .put("state", p.state)
+                        .put("person", p.person?.let(::personJson))
+                        .put("invited_by", p.invitedBy)
+                        .put("ring_expires_at", p.ringExpiresAt)
+                        .put("joined_at", p.joinedAt)
+                        .put("left_at", p.leftAt)
+                )
+            }
+        })
+        .put("type", type.value)
+        .put("direction", direction)
+        .put("peer", peer?.let(::personJson))
+        .put("ring_expires_at", ringExpiresAt)
+        .put("created_at", createdAt)
+        .put("e2ee", e2ee)
+        .put("missed", missed)
+
+    private fun personJson(person: ChatPerson): JSONObject = JSONObject()
+        .put("uid", person.uid)
+        .put("fullname", person.fullname)
+        .put("profile_picture", person.profilePicture)
+        .put("verified", person.verified)
+        .put("badge_key", person.badgeKey)
+        .put("allow_screenshot", person.allowScreenshot)
 
     /** Takes the changed half from [state] and keeps the rest of this one. */
     fun merge(state: ChatCall): ChatCall = copy(

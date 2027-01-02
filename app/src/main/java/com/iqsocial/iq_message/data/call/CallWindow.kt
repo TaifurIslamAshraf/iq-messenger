@@ -67,6 +67,16 @@ object CallWindow {
     var appInFront by mutableStateOf(false)
         internal set
 
+    /**
+     * True while a call's own permission dialog is up.
+     *
+     * Android tells the activity it is being left when that dialog opens, exactly as
+     * it does for the home button, and leaving during a call shrinks it into the
+     * corner - so asking for the camera put the call away under the question.
+     */
+    var askingPermission by mutableStateOf(false)
+        internal set
+
     /** Called by the composition as the call screens come and go. */
     fun showing(call: Boolean, video: Boolean = false) {
         callOnScreen = call

@@ -2,6 +2,7 @@ package com.iqsocial.iq_message.ui.screens
 
 import com.iqsocial.iq_message.ui.theme.Paper
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Spring
@@ -10,10 +11,13 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -37,12 +41,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,11 +61,16 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Velocity
 import com.iqsocial.iq_message.data.media.DeviceGallery
 import com.iqsocial.iq_message.data.media.PhotoQuality
+import com.iqsocial.iq_message.data.media.VideoTrim
+import com.iqsocial.iq_message.ui.components.CircleIconButton
 import com.iqsocial.iq_message.ui.components.HairlineDivider
 import com.iqsocial.iq_message.ui.icons.IqIcons
 import com.iqsocial.iq_message.ui.theme.Crimson
@@ -76,8 +87,12 @@ import kotlinx.coroutines.launch
  *
  * The system picker is still there behind "All photos" and is the right tool for
  * digging through everything; this exists because sending the shot you just took
- * should not mean leaving the conversation. It shows the most recent roll inline,
- * and a tap sends.
+ * should not mean leaving the conversation. It shows the most recent roll inline.
+ *
+ * **A tap opens the thing full screen**, ready to send, with nothing to choose first:
+ * one thing is what is sent nearly every time. Sending several starts with a long press,
+ * or the ring in the corner of a tile; from then on a tap adds or takes away, and Next
+ * shows all of them together before they go.
  *
  * Reading the roll needs a permission the system picker does not, so the tray asks
  * for it in place rather than at launch — and if it is refused, it still offers the
@@ -92,10 +107,18 @@ import kotlinx.coroutines.launch
  */
 @Composable
 fun MediaTray(
-    onPick: (Uri) -> Unit,
+    /** Who it would go to, for the screen that sends it. */
+    recipient: String,
+    /** What to send, which for a photo that was edited is the file made from it. */
+    onPick: (Uri, trim: VideoTrim?, muted: Boolean) -> Unit,
     onOpenSystemPicker: () -> Unit,
     onOpenCamera: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    /**
+     * Told when something opens full screen, and when it closes. It is this tray's, and
+     * goes if the tray does, so the tray has to be left up for as long as it is open.
+     */
+    onPreview: (Boolean) -> Unit
 ) {
     val d = IqTheme.dimens
     val context = LocalContext.current
@@ -104,17 +127,73 @@ fun MediaTray(
     var loaded by remember { mutableStateOf(false) }
 
     /**
-     * What has been picked but not sent yet, in the order it was picked.
+     * The one thing a tap opened, or null.
      *
-     * A tap used to send the photo there and then, which is one tap for the right
-     * photo and no way back from the wrong one - and no way at all to send two.
-     * Now a tap chooses, the bar at the foot says how many, and sending is its own
-     * deliberate press.
+     * Not a selection of one: closing it has to leave the tray as it was, and a tile
+     * still ticked afterwards is something nobody asked for and has to be undone.
+     */
+    var opened by remember { mutableStateOf<Uri?>(null) }
+
+    /**
+     * What has been picked but not sent yet, in the order it was picked. Several are
+     * being chosen for as long as there is anything in it.
      *
      * A list rather than a set, because the order is the order they arrive in the
      * conversation and picking four photos is picking them in an order.
      */
     var chosen by remember { mutableStateOf<List<Uri>>(emptyList()) }
+
+    /** Whether [chosen] is being looked at, full screen. */
+    var reviewing by remember { mutableStateOf(false) }
+
+    /**
+     * The videos that have been cut, each by its own address.
+     *
+     * Kept when a video is taken off the selection and put back: it says so on its
+     * tile, and forgetting would send the parts that were cut out. They go with the
+     * selection, or with the one that was [opened], and then no tile says it is cut.
+     */
+    var trims by remember { mutableStateOf<Map<Uri, VideoTrim>>(emptyMap()) }
+
+    /** The videos that go without their sound, kept and forgotten just as [trims] are. */
+    var muted by remember { mutableStateOf<Set<Uri>>(emptySet()) }
+
+    /** What was done to the photos, the same. */
+    val edits = remember { ImageEdits() }
+
+    fun choose(next: List<Uri>) {
+        chosen = next
+        if (next.isEmpty()) {
+            trims = emptyMap()
+            muted = emptySet()
+            edits.clear()
+        }
+    }
+
+    fun toggle(uri: Uri) = choose(if (uri in chosen) chosen - uri else chosen + uri)
+
+    fun close() {
+        opened = null
+        trims = emptyMap()
+        muted = emptySet()
+        edits.clear()
+    }
+
+    fun send(made: Map<Uri, Uri>) {
+        // Handed over one at a time, in the order they were picked. The
+        // conversation takes them as separate messages - which is what
+        // they are - and the queue sends them in the order they arrive.
+        val going = opened?.let { listOf(it) } ?: chosen
+        val cuts = trims
+        val silent = muted
+        opened = null
+        reviewing = false
+        choose(emptyList())
+        going.forEach { onPick(made[it] ?: it, cuts[it], it in silent) }
+    }
+
+    // Back lets go of the selection before it leaves the conversation.
+    BackHandler(enabled = chosen.isNotEmpty()) { choose(emptyList()) }
 
     val ask = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -320,9 +399,17 @@ fun MediaTray(
             ) {
                 items(items, key = { it.uri.toString() }) { item ->
                     val at = chosen.indexOf(item.uri)
-                    GalleryTile(item, order = if (at < 0) 0 else at + 1) {
-                        chosen = if (at < 0) chosen + item.uri else chosen - item.uri
-                    }
+                    GalleryTile(
+                        item,
+                        order = if (at < 0) 0 else at + 1,
+                        trim = trims[item.uri],
+                        muted = item.uri in muted,
+                        edited = item.uri in edits,
+                        onOpen = {
+                            if (chosen.isEmpty()) opened = item.uri else toggle(item.uri)
+                        },
+                        onSelect = { toggle(item.uri) }
+                    )
                 }
             }
         }
@@ -330,66 +417,90 @@ fun MediaTray(
         // Only once something is chosen: an empty bar sitting under the roll is a
         // button that does nothing, taking room from the thing being chosen from.
         if (chosen.isNotEmpty()) {
-            SendBar(count = chosen.size) {
-                // Handed over one at a time, in the order they were picked. The
-                // conversation takes them as separate messages - which is what
-                // they are - and the queue sends them in the order they arrive.
-                val going = chosen
-                chosen = emptyList()
-                going.forEach(onPick)
-            }
+            NextBar(
+                count = chosen.size,
+                onClear = { choose(emptyList()) },
+                onNext = { reviewing = true }
+            )
         }
+    }
+
+    val showing = remember(opened, chosen, reviewing) {
+        opened?.let { listOf(it) } ?: chosen.takeIf { reviewing }.orEmpty()
+    }
+    if (showing.isNotEmpty()) {
+        val tell by rememberUpdatedState(onPreview)
+        DisposableEffect(Unit) {
+            tell(true)
+            onDispose { tell(false) }
+        }
+        VideoTrimScreen(
+            items = showing,
+            trims = trims,
+            muted = muted,
+            edits = edits,
+            recipient = recipient,
+            onTrim = { uri, trim -> trims = if (trim == null) trims - uri else trims + (uri to trim) },
+            onMute = { uri, on -> muted = if (on) muted + uri else muted - uri },
+            onSend = { made -> send(made) },
+            // Several stay chosen, to add another or take one away. One that was only
+            // opened leaves nothing behind.
+            onDismiss = { if (opened != null) close() else reviewing = false }
+        )
     }
 }
 
 /**
- * The foot of the tray once something is chosen: how many, and send.
+ * The foot of the tray once something is chosen: how many, and on to seeing them.
  *
  * Inside the sheet rather than over the composer, because it belongs to the
  * choosing: it appears with the first tap and leaves with the last one undone, and
  * the composer underneath is for words.
  */
-/** How much larger the send button is than the size it started at. */
-private const val SEND_SCALE = 1.3f
-
 @Composable
-private fun SendBar(count: Int, onSend: () -> Unit) {
+private fun NextBar(count: Int, onClear: () -> Unit, onNext: () -> Unit) {
     val d = IqTheme.dimens
     HairlineDivider()
     Row(
         Modifier
             .fillMaxWidth()
             .background(Paper)
-            .padding(horizontal = d.gutter, vertical = d.gapSm),
+            .padding(start = d.gapSm, end = d.gutter, top = d.gapSm, bottom = d.gapSm),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        CircleIconButton(
+            icon = IqIcons.Close,
+            contentDescription = "Clear selection",
+            onClick = onClear,
+            iconSize = d.iconSm,
+            tint = InkMuted
+        )
         Text(
             if (count == 1) "1 selected" else "$count selected",
             style = MaterialTheme.typography.titleMedium,
-            color = InkMuted
+            color = InkMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
         )
-        Spacer(Modifier.weight(1f))
-        // A third larger than the rest of the tray's controls. It is the one press
-        // the whole tray exists for, made after choosing - often with the phone
-        // held in one hand - and the old pill was the size of a label.
+        // Larger than the rest of the tray's controls: it is the way on, pressed after
+        // choosing, often with the phone held in one hand.
         Row(
             Modifier
-                .clip(RoundedCornerShape(d.radiusLg * SEND_SCALE))
+                .clip(CircleShape)
                 .background(Crimson)
-                .clickable(onClick = onSend)
-                .padding(horizontal = d.gapLg * SEND_SCALE, vertical = d.gapSm * SEND_SCALE),
+                .clickable(onClick = onNext)
+                .padding(horizontal = d.gapXl, vertical = d.gapMd),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                "Send",
-                style = MaterialTheme.typography.titleMedium.let {
-                    it.copy(fontSize = it.fontSize * SEND_SCALE)
-                },
+                "Next",
+                style = MaterialTheme.typography.titleLarge,
                 color = Color.White,
                 fontWeight = FontWeight.SemiBold
             )
-            Spacer(Modifier.width(d.gapXs * SEND_SCALE))
-            Icon(IqIcons.Send, null, Modifier.size(d.iconSm * SEND_SCALE), tint = Color.White)
+            Spacer(Modifier.width(d.gapSm))
+            Icon(IqIcons.ArrowForward, null, Modifier.size(d.icon), tint = Color.White)
         }
     }
 }
@@ -400,12 +511,22 @@ private fun SendBar(count: Int, onSend: () -> Unit) {
  * [order] is its place in the selection, counting from one, or zero for a tile
  * that is not chosen - a number rather than a flag, because picking four photos
  * is picking them in an order and the tile is where that order can be read.
+ *
+ * The corner is a button of its own, a good deal larger than the ring drawn in it, so
+ * that reaching for the ring and just missing does not open the picture instead.
  */
 @Composable
 private fun GalleryTile(
     item: DeviceGallery.Item,
     order: Int = 0,
-    onClick: () -> Unit
+    /** Set on a video that has been cut: its length is then the cut's, and says so. */
+    trim: VideoTrim? = null,
+    /** Set on a video that goes without its sound. */
+    muted: Boolean = false,
+    /** Set on a photo that has been drawn on or cropped. */
+    edited: Boolean = false,
+    onOpen: () -> Unit,
+    onSelect: () -> Unit
 ) {
     val d = IqTheme.dimens
     val context = LocalContext.current
@@ -421,7 +542,7 @@ private fun GalleryTile(
             .aspectRatio(1f)
             .clip(RoundedCornerShape(d.radiusSm))
             .background(FieldGrey)
-            .clickable(onClick = onClick)
+            .combinedClickable(onClick = onOpen, onLongClick = onSelect)
     ) {
         thumb?.let {
             Image(
@@ -436,23 +557,52 @@ private fun GalleryTile(
                     .clip(RoundedCornerShape(d.radiusSm))
             )
         }
-        if (picked) {
+        Box(
+            Modifier
+                .align(Alignment.TopEnd)
+                .size(d.scaled(42))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onSelect
+                )
+                .semantics { contentDescription = if (picked) "Selected, $order" else "Select" }
+                .padding(d.gapXs),
+            contentAlignment = Alignment.TopEnd
+        ) {
             Box(
                 Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(d.gapXs)
-                    .size(d.iconLg)
+                    .size(if (picked) d.iconLg else d.icon)
                     .clip(CircleShape)
-                    .background(Crimson),
+                    .background(if (picked) Crimson else Color.Black.copy(alpha = 0.2f))
+                    .then(
+                        if (picked) Modifier
+                        else Modifier.border(d.scaled(2), Color.White.copy(alpha = 0.85f), CircleShape)
+                    ),
                 contentAlignment = Alignment.Center
             ) {
-                Text(
-                    order.toString(),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold
-                )
+                if (picked) {
+                    Text(
+                        order.toString(),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
+        }
+        if (edited) {
+            Icon(
+                IqIcons.Edit, "Edited",
+                Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(d.gapXs)
+                    .clip(CircleShape)
+                    .background(Crimson)
+                    .padding(d.scaled(3))
+                    .size(d.iconXs),
+                tint = Color.White
+            )
         }
         if (item.isVideo) {
             // Duration marks a video apart from a photo at a glance.
@@ -461,19 +611,23 @@ private fun GalleryTile(
                     .align(Alignment.BottomEnd)
                     .padding(d.gapXs)
                     .clip(RoundedCornerShape(d.radiusSm))
-                    .background(Color.Black.copy(alpha = 0.55f))
+                    .background(if (trim != null || muted) Crimson else Color.Black.copy(alpha = 0.55f))
                     .padding(horizontal = d.gapXs, vertical = 1.dp()),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                if (muted) {
+                    Icon(IqIcons.SpeakerOff, "Muted", Modifier.size(d.iconXs), tint = Color.White)
+                    Spacer(Modifier.width(2.dp()))
+                }
                 Icon(
-                    IqIcons.PlayArrow,
-                    null,
+                    if (trim != null) IqIcons.Trim else IqIcons.PlayArrow,
+                    if (trim != null) "Trimmed" else null,
                     Modifier.size(d.iconXs),
                     tint = Color.White
                 )
                 Spacer(Modifier.width(2.dp()))
                 Text(
-                    clock(item.durationMs),
+                    clock(trim?.lengthMs ?: item.durationMs),
                     style = MaterialTheme.typography.labelSmall,
                     color = Color.White
                 )

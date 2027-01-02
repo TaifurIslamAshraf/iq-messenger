@@ -13,6 +13,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
 /**
@@ -46,7 +47,15 @@ class NotificationActions : BroadcastReceiver() {
             }
 
             ACTION_DECLINE -> {
-                CallCenter.decline(context.applicationContext)
+                val callId = intent.getStringExtra(EXTRA_CALL)?.takeIf { it.isNotBlank() }
+                val told = CallCenter.decline(context.applicationContext, callId) ?: return
+                // Held open until the server has heard: this may be the only thing
+                // running in the process. Not for longer than a receiver is allowed.
+                val pending = goAsync()
+                scope.launch {
+                    withTimeoutOrNull(DECLINE_WAIT_MS) { told.join() }
+                    pending.finish()
+                }
                 return
             }
         }
@@ -107,7 +116,10 @@ class NotificationActions : BroadcastReceiver() {
         const val ACTION_ANSWER = "com.iqsocial.iq_message.ANSWER"
         const val ACTION_DECLINE = "com.iqsocial.iq_message.DECLINE"
         const val EXTRA_CONVERSATION = "conversation_id"
+
+        /** Which call: its id on Decline, the whole call as JSON on Answer. */
         const val EXTRA_CALL = "call_id"
+        private const val DECLINE_WAIT_MS = 8_000L
 
         /** Set on the launch intent when the app is opened by answering. */
         const val EXTRA_ANSWER = "answer_call"

@@ -41,6 +41,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <!-- For sending photos, videos and voice messages after the app is swiped away.
+         Asked for by WorkManager's own service, declared further down, and nothing to
+         do with the ones calls use. Needs declaring in the Play Console. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- For chatheads.ChatHeadService, which holds the process up while a chat
          head floats. Needs the special-use declaration in the Play Console. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
@@ -262,6 +266,14 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keeps user-enabled floating chat heads on screen over other apps so the user can open and reply to conversations" />
         </service>
+
+        <!-- WorkManager's service, which OutboxWorker runs in while files are going up.
+             The library declares it; what is added is the type, without which Android
+             14 and up refuse to start it. -->
+        <service
+            android:name="androidx.work.impl.foreground.SystemForegroundService"
+            android:foregroundServiceType="dataSync"
+            tools:node="merge" />
 
         <!-- Replying and liking from the shade. Not exported: only this app's own
              notifications point at it. -->

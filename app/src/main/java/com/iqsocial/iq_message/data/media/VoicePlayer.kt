@@ -267,8 +267,30 @@ object VoicePlayer {
         }
     }
 
+    /** Ids that changed while they sounded: an upload's, and the message it became. */
+    private val renamed = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    private fun nameOf(messageId: String): String = renamed[messageId] ?: messageId
+
+    /**
+     * What was playing under [from] is now message [to].
+     *
+     * A recording can be played while it is still going up, under the only name it has
+     * then. When it lands its bubble answers to another, and without this the sound
+     * would go on with no bubble left to stop it.
+     */
+    fun rename(from: String, to: String) {
+        scope.launch {
+            if (playingId != from && loadingId != from) return@launch
+            renamed[from] = to
+            if (playingId == from) playingId = to
+            if (loadingId == from) loadingId = to
+        }
+    }
+
     /** Nothing will sound: said on the bubble, and the spinner taken away. */
-    private fun fail(messageId: String) {
+    private fun fail(asked: String) {
+        val messageId = nameOf(asked)
         release()
         // Only while it is still ours: the id may already belong to another note.
         if (loadingId == messageId) loadingId = null
@@ -341,9 +363,9 @@ object VoicePlayer {
             override fun onPlaybackStateChanged(state: Int) {
                 if (player !== created) return
                 when (state) {
-                    Player.STATE_READY -> if (playingId != messageId) {
-                        playingId = messageId
-                        if (loadingId == messageId) loadingId = null
+                    Player.STATE_READY -> nameOf(messageId).let { id ->
+                        if (playingId != id) playingId = id
+                        if (loadingId == id) loadingId = null
                     }
 
                     Player.STATE_ENDED -> stop()
@@ -357,14 +379,15 @@ object VoicePlayer {
                     // Most likely the signed link ran out: a new one, and on from
                     // where it stopped.
                     val from = created.currentPosition
+                    val id = nameOf(messageId)
                     release()
-                    loadingId = messageId
+                    loadingId = id
                     fetch = scope.launch {
-                        open(app, cacheDir, token, messageId, from, retry = false)
+                        open(app, cacheDir, token, id, from, retry = false)
                     }
                 } else {
                     stop()
-                    failedId = messageId
+                    failedId = nameOf(messageId)
                 }
             }
         })
@@ -415,6 +438,7 @@ object VoicePlayer {
     /**
      * Where the note is read from, in order of what costs least:
      *
+     * - the file it was sent from, on the phone that sent it - or is still sending it;
      * - a whole file from before streaming, kept under the message's name;
      * - the media cache, for whatever of the note is in it - all of it once played,
      *   or the start and end that [prefetch] fetched;
@@ -430,10 +454,13 @@ object VoicePlayer {
         messageId: String
     ): MediaSource? = withContext(Dispatchers.IO) {
         val safe = safeName(messageId)
-        val old = File(cacheDir, "voice_$safe.audio")
-        if (old.exists() && old.length() > 0) {
+        val here = UploadQueue.playable(messageId)?.uri
+            ?: MediaFiles.sent(cacheDir, messageId)?.let(Uri::fromFile)
+            ?: File(cacheDir, "voice_$safe.audio").takeIf { it.exists() && it.length() > 0 }
+                ?.let(Uri::fromFile)
+        if (here != null) {
             return@withContext DefaultMediaSourceFactory(DefaultDataSource.Factory(app))
-                .createMediaSource(MediaItem.fromUri(Uri.fromFile(old)))
+                .createMediaSource(MediaItem.fromUri(here))
         }
         DefaultMediaSourceFactory(throughCache(app, token, messageId)).createMediaSource(
             MediaItem.Builder()

@@ -1,6 +1,9 @@
 package com.iqsocial.iq_message.data.call
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -15,6 +18,9 @@ import com.iqsocial.iq_message.data.remote.CallsApi
 import com.iqsocial.iq_message.data.remote.ChatCall
 import com.iqsocial.iq_message.data.remote.ConversationsApi
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -60,6 +66,12 @@ object CallCenter {
      */
     var answering by mutableStateOf<String?>(null)
         private set
+
+    /**
+     * Which answer is being waited on. Moved on by every answer and by every call
+     * ending, so a reply that comes back late can tell it is no longer wanted.
+     */
+    private val answerNo = AtomicInteger()
 
     /** The call this device is actually in - placed here or answered here. */
     private var joinedId by mutableStateOf<String?>(null)
@@ -130,6 +142,9 @@ object CallCenter {
                     CallAudio.end()
                     error = if (r.code == 403) askInstead(context, token, peerId) ?: r.message else r.message
                     busy = false
+                    // A call that came in meanwhile was kept quiet for this one, and
+                    // is still waiting to be answered.
+                    if (ringingHere && CallWindow.appInFront) Ringtone.start(context)
                 }
             }
         }
@@ -171,8 +186,45 @@ object CallCenter {
      *   arriving by push does.
      */
     fun ringing(incoming: ChatCall, context: Context? = null) {
+        val main = Looper.getMainLooper()
+        if (Looper.myLooper() == main) {
+            ring(incoming, context)
+            return
+        }
+        // The socket and the push each have a thread of their own, and a ring worked
+        // out there could be overtaken by the answer: the ringtone was stopped by
+        // Accept and then started by this, and played on over the call. On the main
+        // thread the two take turns.
+        //
+        // Waited for, so the push service is not done - and its process not let go -
+        // before the phone rings, and so a cancel behind this on the same thread
+        // still comes after it.
+        val rung = CountDownLatch(1)
+        Handler(main).post {
+            try {
+                ring(incoming, context)
+            } finally {
+                rung.countDown()
+            }
+        }
+        runCatching { rung.await(RING_WAIT_MS, TimeUnit.MILLISECONDS) }
+    }
+
+    /** [ringing], on the main thread. */
+    private fun ring(incoming: ChatCall, context: Context?) {
+        // Kept before anything else: in a process woken by a push nothing has run
+        // [init], and the end of this call would have no way to take the notice down.
+        context?.let { ringingContext = it.applicationContext }
         if (incoming.id == call?.id || incoming.id == waiting?.id) return
-        (context ?: ringingContext)?.let { me = SessionStore(it).load()?.uid.orEmpty() }
+        // A late copy of a call that is already over.
+        if (EndedCalls.blocks(ringingContext, incoming)) {
+            Log.d(NOTIF_TAG, "skipped_already_ended ring id=${incoming.id}")
+            // Only with no call: otherwise the notice up is that call's, not this one's.
+            if (call == null) ringingContext?.let { RingingNotification.hide(it) }
+            return
+        }
+        EndedCalls.forget(ringingContext, incoming.id)
+        ringingContext?.let { me = SessionStore(it).load()?.uid.orEmpty() }
 
         // Already on one, so this one waits rather than being thrown away.
         //
@@ -196,52 +248,171 @@ object CallCenter {
         //
         // Both would be two ringtones over each other, started a moment apart.
         (context ?: ringingContext)?.let { host ->
-            RingingNotification.show(host, incoming, silent = CallWindow.appInFront)
-            if (CallWindow.appInFront) Ringtone.start(host)
+            //
+            // Read once: the app coming forward in between made it both.
+            val inFront = CallWindow.appInFront
+            RingingNotification.show(host, incoming, silent = inFront)
+            // Looked at again right before the sound: it may have ended meanwhile, and
+            // a call being placed or answered here is not to be rung over.
+            if (inFront && stillRinging(incoming)) {
+                Ringtone.start(host)
+                // The end of a call can arrive on another thread, between the look
+                // and the sound.
+                if (!stillRinging(incoming)) Ringtone.stop()
+            }
+            // The room and the way to the media server, ready before it is answered.
+            // After the ringing, which must not wait for it, and looked at again
+            // once made: the call can end on another thread in the meantime.
+            scope.launch {
+                if (call?.id != incoming.id) return@launch
+                CallEngine.prepareRoom(host.applicationContext, incoming.isGroup)
+                if (call?.id != incoming.id) CallEngine.releaseStaged()
+            }
         }
         armRingTimeout(incoming)
     }
+
+    private fun stillRinging(incoming: ChatCall): Boolean =
+        call?.id == incoming.id && ringingHere && !busy
 
     /**
      * Answers it.
      *
      * [CallsApi.accept] is safe to repeat and so is this, which matters: the same
      * tap can arrive from the ringing screen and from a notification action.
+     *
+     * The microphone, camera and audio are opened while the server is being told, not
+     * after it. Whichever way this then goes other than into the call - refused, or
+     * hung up before the reply - they are let go: here on a refusal, and by
+     * [finish] when the call ends.
+     *
+     * @param pressed the call the notification's Answer was for, as the notification
+     *   carried it. It stands in when this process holds no call - see [restore].
      */
-    fun accept(context: Context) {
-        val current = call ?: return
+    fun accept(context: Context, pressed: ChatCall? = null) {
+        val current = call ?: restore(context, pressed) ?: return
+        // A notice left over from another call must not answer this one.
+        if (pressed != null && pressed.id != current.id) {
+            Log.d(NOTIF_TAG, "accept_other_call id=${pressed.id} held=${current.id}")
+            if (!ringingHere) RingingNotification.hide(context)
+            return
+        }
         // First, before anything that can fail or take a moment: a ringtone still
         // going while the call connects is the loudest kind of bug.
         Ringtone.stop()
+        // The ringing notice goes now too, and its channel's sound with it: it has been
+        // answered, and a heads-up with Answer on it still ringing over the call screen
+        // invites a second press. Before anything that can turn this away.
+        RingingNotification.hide(context)
         if (busy) return
         val token = SessionStore(context).token ?: return
         busy = true
         answering = current.id
-        // The ringing notice goes now too: it has been answered, and a heads-up with
-        // Answer on it still ringing over the call screen invites a second press.
-        RingingNotification.hide(context)
+        val mine = answerNo.incrementAndGet()
+        CallTiming.start()
         scope.launch {
-            when (val r = CallsApi.accept(token, current.id, current)) {
-                is ApiResult.Success -> adopt(context, r.data, current.type)
+            val r = CallsApi.accept(token, current.id, current)
+            // Over before the reply came. Joining now would bring back a call already
+            // hung up, so it is not joined - and the server is told again, because
+            // the first time may have reached it before this answer did.
+            if (mine != answerNo.get()) {
+                if (r is ApiResult.Success && call?.id != current.id) {
+                    CallsApi.end(token, current.id)
+                }
+                return@launch
+            }
+            when (r) {
+                is ApiResult.Success -> {
+                    CallTiming.mark("accept_api_ok")
+                    adopt(context, r.data, current.type)
+                }
                 is ApiResult.Failure -> {
                     error = r.message
+                    // Over, says the server, so there is nothing to go back to
+                    // ringing for. [finish] takes the notice down and lets go of
+                    // whatever was opened for the answer.
+                    if (r.code in CALL_GONE) {
+                        Log.d(NOTIF_TAG, "accept_refused id=${current.id} code=${r.code}")
+                        finish(context)
+                        return@launch
+                    }
                     busy = false
-                    // Back to the ringing screen, where it can be tried again.
+                    // Back to the ringing screen, where it can be tried again - and
+                    // nothing left open for an answer that did not happen.
                     answering = null
+                    CallTiming.stop()
+                    CallEngine.releaseStaged()
                     if (call?.id == current.id) {
                         RingingNotification.show(context, current, silent = true)
+                        // Its time may have run out while the answer was in flight.
+                        if (ringTimer?.isActive != true) armRingTimeout(current)
                     }
                 }
             }
         }
+        // After the request above has been queued, so opening the hardware never
+        // holds it up.
+        scope.launch {
+            if (mine != answerNo.get() || !busy) return@launch
+            CallEngine.prepareAnswer(
+                context,
+                video = current.type == CallType.VIDEO,
+                group = current.isGroup,
+                wanted = { mine == answerNo.get() && answering == current.id }
+            )
+        }
     }
 
-    fun decline(context: Context) {
-        val current = call ?: return
-        Ringtone.stop()
-        val token = SessionStore(context).token ?: return
+    /**
+     * The call an Answer was pressed for, when this process does not hold one.
+     *
+     * Either the process that was ringing was killed, and the call can be taken up
+     * from what the notification carried, or the call is over and the notification
+     * outlived it. Null for the second, with the notification taken down.
+     */
+    private fun restore(context: Context, pressed: ChatCall?): ChatCall? {
+        ringingContext = context.applicationContext
+        // A call being placed has no [call] yet, and is not to be replaced.
+        if (pressed == null || busy || SessionStore(context).token == null) {
+            Log.d(NOTIF_TAG, "accept_no_call_state id=${pressed?.id} busy=$busy")
+            RingingNotification.hide(context)
+            return null
+        }
+        if (EndedCalls.has(context, pressed.id) ||
+            pressed.ringExpiresAt <= System.currentTimeMillis()
+        ) {
+            Log.d(NOTIF_TAG, "skipped_already_ended accept id=${pressed.id}")
+            RingingNotification.hide(context)
+            return null
+        }
+        Log.d(NOTIF_TAG, "restored_from_extra_call id=${pressed.id}")
+        me = SessionStore(context).load()?.uid.orEmpty()
+        rungId = pressed.id.takeIf { pressed.status == CallStatus.ONGOING }
+        call = pressed
+        return pressed
+    }
+
+    /**
+     * Turns it down. Returns the telling of the server, for a caller that has to keep
+     * the process up until it is done.
+     *
+     * @param callId the call the notification's Decline was for. One this phone no
+     *   longer holds still has its notification taken down and the server told.
+     */
+    fun decline(context: Context, callId: String? = null): Job? {
+        val current = call
+        val token = SessionStore(context).token
+        if (current == null || (callId != null && callId != current.id)) {
+            // Unless another call is ringing, whose notification it then is.
+            if (!ringingHere) RingingNotification.hide(context)
+            if (callId == null || token == null || EndedCalls.has(context, callId)) return null
+            EndedCalls.mark(context, callId, over = false)
+            // Refused if it is already over, which is as good as declined.
+            return scope.launch { CallsApi.decline(token, callId) }
+        }
         finish(context)
-        scope.launch { CallsApi.decline(token, current.id) }
+        if (token == null) return null
+        return scope.launch { CallsApi.decline(token, current.id) }
     }
 
     /* -- ending -------------------------------------------------------------- */
@@ -283,7 +454,7 @@ object CallCenter {
         val token = SessionStore(context).token ?: return
         scope.launch {
             when (val r = CallsApi.invite(token, live.id, uids)) {
-                is ApiResult.Success -> updated(r.data)
+                is ApiResult.Success -> updated(r.data, context)
                 is ApiResult.Failure -> error = r.message
             }
         }
@@ -300,7 +471,7 @@ object CallCenter {
         val token = SessionStore(context).token ?: return
         scope.launch {
             val r = CallsApi.one(token, live.id)
-            if (r is ApiResult.Success) updated(r.data)
+            if (r is ApiResult.Success) updated(r.data, context)
         }
     }
 
@@ -332,6 +503,7 @@ object CallCenter {
     fun declineWaiting(context: Context) {
         val next = waiting ?: return
         clearWaiting()
+        EndedCalls.mark(context, next.id, over = false)
         val token = SessionStore(context).token ?: return
         scope.launch { CallsApi.decline(token, next.id) }
     }
@@ -354,7 +526,14 @@ object CallCenter {
         }
     }
 
-    fun updated(state: ChatCall) {
+    fun updated(state: ChatCall, context: Context? = null) {
+        context?.let { ringingContext = it.applicationContext }
+        if (state.status == CallStatus.ENDED) {
+            // Before asking whether it is ours: the end can overtake the ring, or
+            // reach a new process after the one that was ringing was killed.
+            EndedCalls.mark(ringingContext, state.id, over = true)
+            if (call == null) ringingContext?.let { RingingNotification.hide(it) }
+        }
         // The second call can end before it is answered - cancelled, or picked up on
         // another device - and nothing else is watching it.
         waiting?.let { held ->
@@ -364,6 +543,9 @@ object CallCenter {
         if (state.id != current.id) return
         val merged = current.merge(state)
         call = merged
+        // Answered, here or on another of their devices, or over. Not on `ongoing`
+        // alone: a group call is that for everyone else while it still rings here.
+        if (!ringingHere) Ringtone.stop()
         // Answered, so the waiting tone has done its job. Said here because this is
         // where the status actually changes - stopping it only in `finish` would
         // leave it ringing underneath a connected call.
@@ -371,7 +553,7 @@ object CallCenter {
         // Over - or over for this person while it rang: turned down or picked up on
         // another of their devices, or rung out. The others carry on without this
         // phone, which has nothing left to ring for.
-        if (merged.status == CallStatus.ENDED || ringGone(merged)) finish()
+        if (merged.status == CallStatus.ENDED || ringGone(merged)) finish(context)
     }
 
     private fun ringGone(live: ChatCall): Boolean =
@@ -381,6 +563,10 @@ object CallCenter {
     /* -- the machinery ------------------------------------------------------- */
 
     private fun adopt(context: Context, session: CallSession, type: CallType) {
+        // Whatever was ringing, and however it came to be: a call that is on never
+        // rings. One that came in while this one was being placed is replaced below,
+        // and nothing else would have stopped its sound.
+        Ringtone.stop()
         joinedId = session.call.id
         call = session.call
         busy = false
@@ -490,6 +676,9 @@ object CallCenter {
         ringTimer = scope.launch {
             val wait = until - System.currentTimeMillis()
             if (wait > 0) delay(wait)
+            // Not under an answer the server is still being told of: that decides it,
+            // and starts this again if it is refused.
+            if (busy && answering == target.id) return@launch
             if (call?.id == target.id &&
                 (call?.status == CallStatus.RINGING || ringingHere)
             ) finish()
@@ -513,6 +702,8 @@ object CallCenter {
     }
 
     private fun finish(context: Context? = null) {
+        val host = context ?: ringingContext
+        call?.let { EndedCalls.mark(host, it.id, over = it.status == CallStatus.ENDED) }
         Ringback.stop()
         Ringtone.stop()
         clearWaiting()
@@ -521,7 +712,10 @@ object CallCenter {
         unconfirmed?.cancel()
         unconfirmed = null
         call = null
+        // Again, now that no ring can still find the call: see [ring].
+        Ringtone.stop()
         busy = false
+        answerNo.incrementAndGet()
         answering = null
         joinedId = null
         rungId = null
@@ -533,9 +727,7 @@ object CallCenter {
         // round to stopping. [CallService] took them, and lets go again as it dies.
         CallScreenLock.releaseActive()
         CallService.stop()
-        context?.let { RingingNotification.hide(it) } ?: ringingContext?.let {
-            RingingNotification.hide(it)
-        }
+        host?.let { RingingNotification.hide(it) }
     }
 
     /**
@@ -623,9 +815,105 @@ object CallCenter {
      */
     private const val UNCONFIRMED_MS = 4_000L
 
+    /** How long a push or socket thread waits for the main one to ring. */
+    private const val RING_WAIT_MS = 5_000L
+
     /** How long an invitation into a running call rings when the server sets no end. */
     private const val INVITE_RING_MS = 45_000L
 
     /** A participant's states that mean their phone should no longer be ringing. */
     private val RING_OVER = setOf("joined", "left", "declined", "missed", "busy")
+
+    /** What `/accept` answers for a call that can no longer be joined. */
+    private val CALL_GONE = setOf(404, 409, 410)
+
+    /** `adb logcat -s CallNotif`: what became of a press on the ringing notification. */
+    const val NOTIF_TAG = "CallNotif"
+}
+
+/**
+ * The calls that have lately ended here, so a late push cannot ring for one again.
+ *
+ * On disk as well as in memory: the push that comes late is often the one that
+ * starts a new process.
+ */
+private object EndedCalls {
+
+    /** [over]: the server ended it for everyone, rather than this phone leaving it. */
+    private class Ended(val at: Long, val over: Boolean)
+
+    private val held = LinkedHashMap<String, Ended>()
+    private var loaded = false
+
+    @Synchronized
+    fun mark(context: Context?, id: String, over: Boolean) {
+        if (id.isBlank()) return
+        load(context)
+        val before = held.remove(id)
+        held[id] = Ended(System.currentTimeMillis(), over || before?.over == true)
+        save(context)
+    }
+
+    @Synchronized
+    fun forget(context: Context?, id: String) {
+        load(context)
+        if (held.remove(id) != null) save(context)
+    }
+
+    @Synchronized
+    fun has(context: Context?, id: String): Boolean {
+        load(context)
+        prune()
+        return id in held
+    }
+
+    /**
+     * Whether [incoming] is a leftover rather than a new ring.
+     *
+     * Somebody who left a group call and is added back is rung with the same id, by
+     * a call that is `ongoing`. That one is real, unless the whole call has ended.
+     */
+    @Synchronized
+    fun blocks(context: Context?, incoming: ChatCall): Boolean {
+        load(context)
+        prune()
+        val ended = held[incoming.id] ?: return false
+        return ended.over || incoming.status != CallStatus.ONGOING
+    }
+
+    private fun prune() {
+        val now = System.currentTimeMillis()
+        // Either way out of range: a clock set back must not hold one for good.
+        held.values.removeAll { now - it.at !in 0..KEEP_MS }
+        while (held.size > KEEP) held.remove(held.keys.first())
+    }
+
+    private fun load(context: Context?) {
+        if (loaded || context == null) return
+        loaded = true
+        val now = LinkedHashMap(held)
+        held.clear()
+        prefs(context).getString(KEY, null).orEmpty().lineSequence().forEach { line ->
+            val parts = line.split(' ', limit = 3)
+            val at = parts[0].toLongOrNull() ?: return@forEach
+            if (parts.size == 3) held[parts[2]] = Ended(at, parts[1] == "1")
+        }
+        held.putAll(now)
+    }
+
+    private fun save(context: Context?) {
+        prune()
+        if (context == null) return
+        val lines = held.entries.joinToString("\n") { (id, e) ->
+            "${e.at} ${if (e.over) 1 else 0} $id"
+        }
+        prefs(context).edit().putString(KEY, lines).apply()
+    }
+
+    private fun prefs(context: Context) =
+        context.applicationContext.getSharedPreferences("ended_calls", Context.MODE_PRIVATE)
+
+    private const val KEY = "ended"
+    private const val KEEP = 30
+    private const val KEEP_MS = 3 * 60_000L
 }

@@ -42,7 +42,7 @@ private fun rememberMediaCache(conversationId: String, token: String?): Retained
                 else MediaCache.peek(key.messageId)
             },
             fetch = { key ->
-                if (key.localUri.isNotBlank()) DeviceGallery.preview(context, Uri.parse(key.localUri))
+                if (key.localUri.isNotBlank()) DeviceGallery.preview(context, Uri.parse(key.localUri), key.video)
                 else MediaCache.load(token, key.messageId, thumbnailOnly = key.video)
             }
         )

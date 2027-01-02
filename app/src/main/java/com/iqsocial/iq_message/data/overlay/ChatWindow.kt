@@ -28,7 +28,7 @@ import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.lifecycle.setViewTreeViewModelStoreOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.iqsocial.iq_message.MainActivity
-import com.iqsocial.iq_message.data.call.CallCenter
+import com.iqsocial.iq_message.data.call.CallGate
 import com.iqsocial.iq_message.data.push.MessageNotifications
 import com.iqsocial.iq_message.data.profile.SettingsRepository
 import com.iqsocial.iq_message.data.remote.CallType
@@ -483,7 +483,7 @@ object ChatWindow {
      */
     private fun handOver(app: Context, peerId: String, type: CallType) {
         close()
-        CallCenter.start(app, peerId, type)
+        CallGate.start(app, peerId, type)
         runCatching {
             app.startActivity(
                 Intent(app, MainActivity::class.java).apply {

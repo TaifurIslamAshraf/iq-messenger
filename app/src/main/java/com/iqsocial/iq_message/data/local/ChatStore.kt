@@ -21,7 +21,7 @@ import com.iqsocial.iq_message.data.auth.SessionStore
  */
 @Database(
     entities = [MessageRow::class, ConversationRow::class, OutboxRow::class, UploadRow::class],
-    version = 3,
+    version = 6,
     exportSchema = false
 )
 abstract class ChatStore : RoomDatabase() {
@@ -138,6 +138,54 @@ abstract class ChatStore : RoomDatabase() {
         }
 
         /**
+         * Remembers how far an upload has got, so a late failure resumes from there.
+         *
+         * The defaults say "nothing sent yet", which is how every row written before
+         * this was treated: it starts from the first byte, as it would have.
+         */
+        private val ADD_UPLOAD_STAGE = object : Migration(3, 4) {
+            override fun migrate(connection: SQLiteConnection) {
+                connection.execSQL(
+                    "ALTER TABLE `uploads` ADD COLUMN `mediaId` TEXT NOT NULL DEFAULT ''"
+                )
+                connection.execSQL(
+                    "ALTER TABLE `uploads` ADD COLUMN `stage` INTEGER NOT NULL DEFAULT 0"
+                )
+            }
+        }
+
+        /**
+         * Remembers which part of a video is to be sent.
+         *
+         * The defaults say "all of it", which is what every row written before this
+         * was going to send.
+         */
+        private val ADD_UPLOAD_TRIM = object : Migration(4, 5) {
+            override fun migrate(connection: SQLiteConnection) {
+                connection.execSQL(
+                    "ALTER TABLE `uploads` ADD COLUMN `trimStartMs` INTEGER NOT NULL DEFAULT 0"
+                )
+                connection.execSQL(
+                    "ALTER TABLE `uploads` ADD COLUMN `trimEndMs` INTEGER NOT NULL DEFAULT -1"
+                )
+            }
+        }
+
+        /**
+         * Remembers that a video is to go without its sound.
+         *
+         * The default says "with it", which is how every row written before this was
+         * going to go.
+         */
+        internal val ADD_UPLOAD_MUTE = object : Migration(5, 6) {
+            override fun migrate(connection: SQLiteConnection) {
+                connection.execSQL(
+                    "ALTER TABLE `uploads` ADD COLUMN `muteAudio` INTEGER NOT NULL DEFAULT 0"
+                )
+            }
+        }
+
+        /**
          * Migrations on the way up; starting again only on the way down.
          *
          * A downgrade means somebody has installed an older build over a newer one,
@@ -150,7 +198,9 @@ abstract class ChatStore : RoomDatabase() {
             // away is a transaction rather than a delete.
             discardIfAnotherAccount(app)
             return Room.databaseBuilder(app, ChatStore::class.java, DB)
-                .addMigrations(ADD_UPLOADS, ADD_UPLOAD_HD)
+                .addMigrations(
+                    ADD_UPLOADS, ADD_UPLOAD_HD, ADD_UPLOAD_STAGE, ADD_UPLOAD_TRIM, ADD_UPLOAD_MUTE
+                )
                 .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true)
                 .build()
         }

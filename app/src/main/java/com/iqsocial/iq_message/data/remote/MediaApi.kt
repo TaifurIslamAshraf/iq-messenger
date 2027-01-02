@@ -118,7 +118,7 @@ object MediaApi {
             }
             val code = conn.responseCode
             if (code in 200..299) ApiResult.Success(Unit)
-            else ApiResult.Failure("Upload failed ($code)")
+            else ApiResult.Failure("Upload failed ($code)", code = code)
         } catch (e: java.io.IOException) {
             // The connection broke: the signal went mid-upload, a timeout, a reset.
             // Marked offline, so the queue waits for the network and sends it again
@@ -161,6 +161,19 @@ object MediaApi {
         sink.flush()
         onProgress(done)
     }
+
+    /**
+     * Whether the same request may well succeed later: the network was not there, or
+     * the server was busy or broken rather than saying no.
+     */
+    fun worthRetrying(why: ApiResult.Failure): Boolean =
+        why.offline || why.code == 408 || why.code == 429 || why.code in 500..599
+
+    /**
+     * Whether storage turned a presigned link away, as it does with one that has
+     * expired. Only for what [putBytes] answers: the cure is a new link.
+     */
+    fun linkRefused(why: ApiResult.Failure): Boolean = why.code == 400 || why.code == 403
 
     /** Uploads can be large and slow; the API timeout is far too tight for them. */
     private const val UPLOAD_TIMEOUT_MS = 120_000

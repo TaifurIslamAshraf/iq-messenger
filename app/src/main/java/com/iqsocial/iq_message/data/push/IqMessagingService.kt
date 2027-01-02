@@ -159,9 +159,9 @@ class IqMessagingService : FirebaseMessagingService() {
 
             // Somebody else got there first, or it is over. Either way this phone
             // stops - which is the whole purpose of sending these.
-            "call:accepted", "call:updated", "call:ended" ->
+            "call:accepted", "call:updated", "call:ended", "call:cancelled" ->
                 payload.optJSONObject("call")
-                    ?.let { CallCenter.updated(ChatCall.stateFrom(it)) }
+                    ?.let { CallCenter.updated(ChatCall.stateFrom(it), applicationContext) }
 
             else -> Unit
         }

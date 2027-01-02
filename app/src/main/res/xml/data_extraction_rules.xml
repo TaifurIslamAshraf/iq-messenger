@@ -9,6 +9,8 @@
         <include .../>
         <exclude .../>
         -->
+        <!-- Files on their way to the server; see backup_rules.xml. -->
+        <exclude domain="file" path="pending_uploads/" />
     </cloud-backup>
     <!--
     <device-transfer>

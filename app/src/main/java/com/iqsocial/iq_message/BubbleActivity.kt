@@ -7,7 +7,7 @@ import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import com.iqsocial.iq_message.data.AppStart
-import com.iqsocial.iq_message.data.call.CallCenter
+import com.iqsocial.iq_message.data.call.CallGate
 import com.iqsocial.iq_message.data.push.MessageNotifications
 import com.iqsocial.iq_message.data.remote.CallType
 import com.iqsocial.iq_message.ui.screens.ChatScreen
@@ -119,7 +119,7 @@ class BubbleActivity : ComponentActivity() {
      * for it, so there is no second route to keep in step.
      */
     private fun handOverForCall(peerId: String, type: CallType) {
-        CallCenter.start(applicationContext, peerId, type)
+        CallGate.start(applicationContext, peerId, type)
         startActivity(
             Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP

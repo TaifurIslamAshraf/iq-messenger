@@ -13,6 +13,8 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -23,6 +25,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -55,6 +58,7 @@ import androidx.compose.ui.text.font.FontWeight
 import com.iqsocial.iq_message.ui.icons.IqIcons
 import com.iqsocial.iq_message.ui.theme.Crimson
 import com.iqsocial.iq_message.ui.theme.IqTheme
+import kotlinx.coroutines.delay
 
 /**
  * A ring light for video calls in the dark.
@@ -74,38 +78,63 @@ object RingLight {
     var strength by mutableFloatStateOf(DEFAULT_STRENGTH)
 
     const val DEFAULT_STRENGTH = 0f
+
+    /**
+     * The call whose "it's dark" card has been seen or sent away, so it is not
+     * offered twice in one call. Held here because the call screen comes and goes
+     * during a call. The switch stays in the camera look panel either way.
+     */
+    var dismissedFor by mutableStateOf<String?>(null)
+        private set
+
+    fun dismissPrompt(callId: String?) {
+        if (callId != null) dismissedFor = callId
+    }
+
+    /** How long the card stays if nobody touches it. */
+    const val PROMPT_MS = 8_000L
 }
 
 /**
  * Whether it is dark around the phone, from the ambient light sensor.
  *
- * With a gap between "dark" and "light again", so a reading hovering around one
- * number does not make the switch blink in and out. A phone with no light sensor
- * cannot say, and is treated as dark: the switch is offered rather than withheld.
+ * Dark only once it has stayed below [DARK_BELOW_LUX] for [DARK_HOLD_MS]: a hand
+ * over the sensor, or the phone turned from the light, is one low reading and not
+ * a dark room. With a gap between "dark" and "light again", so a reading hovering
+ * around one number does not make the switch blink in and out. A phone with no
+ * light sensor cannot say, and is not told it is dark.
  */
 @Composable
 fun rememberDarkSurroundings(active: Boolean): Boolean {
     val context = LocalContext.current
     var dark by remember { mutableStateOf(false) }
+    /** The last reading was a dark one. Timed below, not by the next reading: the sensor only speaks on a change. */
+    var low by remember { mutableStateOf(false) }
+    LaunchedEffect(active, low) {
+        if (!active || !low) return@LaunchedEffect
+        delay(DARK_HOLD_MS)
+        dark = true
+    }
     DisposableEffect(active) {
         if (!active) return@DisposableEffect onDispose { }
         val sensors = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         val light = sensors?.getDefaultSensor(Sensor.TYPE_LIGHT)
-        if (sensors == null || light == null) {
-            dark = true
-            return@DisposableEffect onDispose { }
-        }
+        if (sensors == null || light == null) return@DisposableEffect onDispose { }
         val listener = object : SensorEventListener {
             override fun onSensorChanged(event: SensorEvent) {
                 val lux = event.values.firstOrNull() ?: return
-                if (!dark && lux < DARK_BELOW_LUX) dark = true
-                else if (dark && lux > LIGHT_ABOVE_LUX) dark = false
+                low = lux < DARK_BELOW_LUX
+                if (lux > LIGHT_ABOVE_LUX) dark = false
             }
 
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
         }
         sensors.registerListener(listener, light, SensorManager.SENSOR_DELAY_NORMAL)
-        onDispose { sensors.unregisterListener(listener) }
+        onDispose {
+            sensors.unregisterListener(listener)
+            low = false
+            dark = false
+        }
     }
     return dark
 }
@@ -167,7 +196,7 @@ fun AutoLowLightLift(active: Boolean, ringOn: Boolean) {
         val lift = darkness * cap
         CameraLook.setAutoLift(lift)
         // And the camera itself asked for more exposure, by the same measure: its
-        // full ask at MAX_LIFT, half of it under the ring light.
+        // full ask at MAX_LIFT, about half of it under the ring light.
         livekit.org.webrtc.TunedCamera2Capturer.setLowLight(lift / MAX_LIFT)
     }
 }
@@ -187,12 +216,12 @@ private const val DIM_LUX = 8f
 
 /**
  * As far as the picture is lifted. Was 0.42, which lifted the shadows' grain with
- * the face; see [CameraLook.MAX_AUTO_LIFT], which holds the same line.
+ * the face. The same number as the line [CameraLook] holds, so the two cannot part.
  */
-private const val MAX_LIFT = 0.24f
+private const val MAX_LIFT = CameraLook.MAX_AUTO_LIFT
 
 /** As far as it is lifted while the ring light is lighting the face. */
-private const val RING_LIFT_CAP = 0.12f
+private const val RING_LIFT_CAP = 0.16f
 
 /** How long the cap takes to ease when the ring light is switched. */
 private const val CAP_EASE_MS = 800
@@ -292,6 +321,8 @@ fun FullBrightness(active: Boolean) {
 fun RingLightControl(
     on: Boolean,
     onToggle: (Boolean) -> Unit,
+    /** Sends the card away for the rest of the call. Only offered while the light is off. */
+    onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val d = IqTheme.dimens
@@ -329,6 +360,22 @@ fun RingLightControl(
                     checkedBorderColor = Crimson
                 )
             )
+            if (!on) {
+                Spacer(Modifier.width(d.gapXs))
+                Box(
+                    Modifier
+                        .size(d.iconButtonLg)
+                        .clip(CircleShape)
+                        .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        IqIcons.Close, "Dismiss",
+                        Modifier.size(d.iconSm),
+                        tint = Color.White.copy(alpha = 0.75f)
+                    )
+                }
+            }
         }
         if (on) {
             Spacer(Modifier.height(d.gapXs))
@@ -366,8 +413,9 @@ private const val LAMP_WIDTH = 0.5f
 private val LAMP_HEIGHT = 9.dp
 private val LAMP_GAP = 8.dp
 
-/** Below this the switch is offered. */
-private const val DARK_BELOW_LUX = 15f
+/** Below this, for [DARK_HOLD_MS] without a break, the switch is offered. */
+private const val DARK_BELOW_LUX = 12f
+private const val DARK_HOLD_MS = 2_500L
 
 /** Above this it goes away again - unless the light is already on. */
 private const val LIGHT_ABOVE_LUX = 40f
