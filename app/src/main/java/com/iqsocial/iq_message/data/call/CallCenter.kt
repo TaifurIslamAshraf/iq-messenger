@@ -111,9 +111,9 @@ object CallCenter {
         val token = SessionStore(context).token ?: return
         busy = true
         error = null
-        // Before the request, not after it. Everything from here until the other
-        // phone rings used to be silence, and silence after pressing call is what
-        // makes people press it again.
+        // Before the request, not after it. A long silence after pressing call is
+        // what makes people press it again, so [Ringback] beeps if the ringing is
+        // slow to start - and stays quiet if it is not.
         //
         // The call's audio session first, so the tone plays as part of a call -
         // in communication mode, with focus taken - rather than starting as an

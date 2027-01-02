@@ -21,7 +21,8 @@ import com.iqsocial.iq_message.data.media.Tones
  * - **[connecting]** - the call has been asked for and the other phone is not
  *   ringing yet. A short beep, repeated. It means "going", not "ringing", and it
  *   covers the gap that used to be dead air: the request flying out, the server
- *   finding the other person, the push reaching a phone that may be asleep.
+ *   finding the other person, the push reaching a phone that may be asleep. Only
+ *   heard when that takes a while - see [CONNECTING_WAIT_MS].
  * - **[ringing]** - their phone is ringing. The app's own ringback, which is what
  *   every caller is listening for and the thing that says the call has landed.
  *
@@ -41,9 +42,15 @@ object Ringback {
     private var player: MediaPlayer? = null
 
     private val hand = Handler(Looper.getMainLooper())
+
+    /** The next beep, or the first one still waiting to be needed. */
     private var again: Runnable? = null
 
-    /** The beep, for a call that has left but not arrived. Safe to repeat. */
+    /**
+     * The beep, for a call that has left but not arrived. Safe to repeat.
+     *
+     * Not at once: see [CONNECTING_WAIT_MS].
+     */
     @Synchronized
     fun connecting(context: Context) = play(context, Stage.CONNECTING)
 
@@ -78,6 +85,24 @@ object Ringback {
         stage = want
 
         val app = context.applicationContext
+        if (want == Stage.RINGING) {
+            sound(app, want)
+            return
+        }
+        val task = Runnable { firstBeep(app) }
+        again = task
+        hand.postDelayed(task, CONNECTING_WAIT_MS)
+    }
+
+    @Synchronized
+    private fun firstBeep(app: Context) {
+        // Ringing, answered or over while this waited; or already beeping, for a
+        // call placed again in the meantime.
+        if (stage != Stage.CONNECTING || player != null) return
+        sound(app, Stage.CONNECTING)
+    }
+
+    private fun sound(app: Context, want: Stage) {
         runCatching {
             val sound = MediaPlayer()
             sound.setAudioAttributes(
@@ -157,11 +182,39 @@ object Ringback {
         again = null
         val playing = player ?: return
         player = null
-        runCatching { playing.stop() }
-        runCatching { playing.release() }
+        fadeOut(playing, FADE_STEPS - 1)
+    }
+
+    /**
+     * Turns [playing] down over a few hundredths of a second, then lets it go.
+     *
+     * Stopped dead, a tone ends in the middle of a wave, and that is heard as a
+     * click. By now it is nobody's [player], so nothing else can touch it.
+     */
+    private fun fadeOut(playing: MediaPlayer, step: Int) {
+        val audible = step > 0 && runCatching { playing.isPlaying }.getOrDefault(false)
+        if (!audible) {
+            runCatching { playing.stop() }
+            runCatching { playing.release() }
+            return
+        }
+        val level = step.toFloat() / FADE_STEPS
+        runCatching { playing.setVolume(level, level) }
+        hand.postDelayed({ fadeOut(playing, step - 1) }, FADE_STEP_MS)
     }
 
     /** Long enough to be a gap between beeps, short enough not to sound dropped. */
     private const val BEEP_GAP_MS = 700L
+
+    /**
+     * How long a call may take to start ringing before the beep is worth hearing.
+     *
+     * The server usually answers well inside the beep's own length, so a beep begun
+     * at once was cut off by the ringback and heard as a thump before every call.
+     */
+    private const val CONNECTING_WAIT_MS = 1_500L
+
+    private const val FADE_STEPS = 5
+    private const val FADE_STEP_MS = 10L
 
 }
